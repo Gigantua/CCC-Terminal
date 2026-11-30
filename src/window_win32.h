@@ -64,6 +64,9 @@ public:
 
     static bool loadVulkan() { return SUCCEEDED(__HrLoadAllImportsForDll("vulkan-1.dll")); }
 
+    // Paces a swapchain that does not wait for the display itself (MAILBOX) to the desktop's refresh.
+    static void waitForCompositor() { DwmFlush(); }
+
     static std::vector<const char*> surfaceExtensions() { return { VK_KHR_WIN32_SURFACE_EXTENSION_NAME }; }
 
     static VkSurfaceKHR makeSurface(VkInstance instance, void* self) {
@@ -181,6 +184,12 @@ public:
         return true;
     }
 
+    // Shown until the first Vulkan frame: the terminal's default background, not the system white.
+    static HBRUSH backgroundBrush() {
+        static HBRUSH brush = CreateSolidBrush(RGB(0x0C, 0x0C, 0x0C));
+        return brush;
+    }
+
     bool create(int clientW, int clientH, InputQueue& queue, const WindowSettings& saved) {
         RECT restoreRect = { saved.rect.left, saved.rect.top, saved.rect.right, saved.rect.bottom };
         const RECT* restore = saved.hasRect ? &restoreRect : nullptr;
@@ -193,6 +202,7 @@ public:
         wc.hInstance = instance;
         wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_IBEAM);
         wc.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
+        wc.hbrBackground = backgroundBrush();
         wc.lpszClassName = L"ccc";
         RegisterClassExW(&wc);
         DWORD style = WS_OVERLAPPEDWINDOW;
@@ -701,8 +711,12 @@ private:
             ValidateRect(hwnd, nullptr);
             requestFrame();
             return 0;
-        case WM_ERASEBKGND:
+        case WM_ERASEBKGND: {
+            RECT r;
+            GetClientRect(hwnd, &r);
+            FillRect((HDC)wp, &r, backgroundBrush());
             return 1;
+        }
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
                 showPointer(!pointerHidden);

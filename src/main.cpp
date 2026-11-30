@@ -2,6 +2,7 @@
 #include "glyphs.h"
 #include "gpu_vulkan.h"
 #include "headless.h"
+#include "session.h"
 #include "settings.h"
 #include "tabs.h"
 #include "window.h"
@@ -98,7 +99,8 @@ static GpuConstants stripConstants(GpuConstants k, const Strip& strip, const scr
     return k;
 }
 
-static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, InputQueue& inputs, const Options& opt, FontChoice& font, const std::atomic<bool>& quit, int& exitCode) {
+static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, Session& session, InputQueue& inputs, const Options& opt, FontChoice& font, const std::atomic<bool>& quit, int& exitCode) {
+    constexpr unsigned RECOVER_MS = 500;
     GlyphCache glyphs;
     if (!glyphs.init()) return;
     unsigned appliedDpi = 0;
@@ -107,7 +109,7 @@ static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, InputQueue& inputs, co
     Console::Frame bar;
     int shownProgress = 0;
     while (!quit) {
-        waitForChange(blinking, tabs.expireParked());
+        waitForChange(blinking, (std::min)(tabs.expireParked(), gpu.lost() ? RECOVER_MS : NO_LIMIT));
         if (quit) break;
         for (const TabHandoff& h : inputs.takeHandoffs()) tabs.adopt(h, h.index);
         for (const InputEvent& e : inputs.take()) handleTabEvent(e, tabs, opt, win);
@@ -115,6 +117,12 @@ static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, InputQueue& inputs, co
         serveRequests(tabs, win, inputs, font, fontDirty);
         tabs.reap(exitCode);
         if (tabs.list.empty()) { win.tabCount = 0; win.requestClose(); break; }
+        session.save(tabs.folders(), tabs.active);
+        // A GPU driver reset kills every Vulkan object: build them again (retrying while the driver comes back) and refill the glyph atlas.
+        if (gpu.lost()) {
+            if (!gpu.recover()) continue;
+            appliedDpi = 0;
+        }
         unsigned dpi = win.dpi;
         if (dpi != appliedDpi) { appliedDpi = dpi; fontDirty = true; }
         if (fontDirty) applyFont(font, glyphs, gpu, tabs, win, dpi);
@@ -135,6 +143,7 @@ static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, InputQueue& inputs, co
         win.setPointer(pointerNamed(view.frame.pointer));
         gpu.resize(w, h);
         gpu.beginFrame();
+        if (gpu.lost()) { wakeFrame(); continue; }
         bool blinkOn = blinkPhaseOn(secondsNow()), focused = win.focused;
         screen::Highlight highlight = view.highlight;
         highlight.hollowCursor = !focused;
@@ -142,6 +151,7 @@ static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, InputQueue& inputs, co
         strip::layout(bar, strip, tabs.stripTabs(), tabs.active, win.stripHover(), view.bg);
         size_t termCells = (size_t)view.frame.cols * view.frame.rows;
         GpuCell* cells = gpu.cells(termCells + bar.cols);
+        if (!cells) { wakeFrame(); continue; }
         Menu menu = win.menuView();
         Console::Frame withMenu;
         if (menu.open) { withMenu = view.frame; menu.draw(withMenu); }
@@ -160,6 +170,8 @@ static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, InputQueue& inputs, co
         k.stripCols = bar.cols;
         k.pictureCount = screen::uploadPictures(view.frame, glyphs.metrics(), gpu);
         gpu.draw(k, opt.vsync, opt.shot);
+        if (gpu.lost()) wakeFrame();
+        else if (opt.vsync && !gpu.pacesItself()) Window::waitForCompositor();
         blinking = (focused && view.highlight.cursorRow >= 0) || view.frame.blinking;
     }
     gpu.waitIdle();
@@ -184,16 +196,34 @@ static int runWindow(const Options& opt) {
         saved.hasRect = true;
         saved.maximized = false;
     }
-    Window win;
-    if (!win.create(clientW, clientH, inputs, saved)) return 1;
+    // The GPU driver takes most of the startup time and needs no window: start it while the window and the shells come up.
     Gpu gpu;
-    if (!Window::loadVulkan() || !gpu.init(Window::surfaceExtensions(), Window::makeSurface, &win, win.width, win.height)) { win.alert("Vulkan is not available."); return 1; }
+    bool gpuStarted = false;
+    std::filesystem::path settingsFile = WindowSettings::path();
+    std::filesystem::path pipelineCache = settingsFile.empty() ? settingsFile : settingsFile.parent_path() / "pipeline.bin";
+    std::thread gpuStart([&] { gpuStarted = Window::loadVulkan() && gpu.start(Window::surfaceExtensions(), pipelineCache); });
     Tabs tabs;
+    Session session;
+    bool shellStarted = true;
+    Session::Restored restored = remember && !opt.adopting ? Session::claimOrphans() : Session::Restored();
     if (opt.adopting) tabs.adopt(adopted, 0);
-    else if (!tabs.open(tabArgs(opt, true))) { win.alert("Cannot start the shell process."); return 1; }
+    else if (!restored.folders.empty()) {
+        for (const std::string& folder : restored.folders)
+            if (!tabs.open(tabArgs(opt, true), folder, -1)) tabs.open(tabArgs(opt, true), std::string(), -1);
+        tabs.select(restored.active);
+        shellStarted = !tabs.list.empty() || tabs.open(tabArgs(opt, true));
+    }
+    else shellStarted = tabs.open(tabArgs(opt, true));
+    if (remember) session.begin();
+    Window win;
+    bool created = win.create(clientW, clientH, inputs, saved);
+    gpuStart.join();
+    if (!created) return 1;
+    if (!gpuStarted || !gpu.attach(Window::makeSurface, &win, win.width, win.height)) { win.alert("Vulkan is not available."); return 1; }
+    if (!shellStarted) { win.alert("Cannot start the shell process."); return 1; }
     std::atomic<bool> quit{ false };
     int exitCode = 0;
-    std::thread render(renderLoop, std::ref(win), std::ref(tabs), std::ref(gpu), std::ref(inputs), std::cref(opt), std::ref(font), std::cref(quit), std::ref(exitCode));
+    std::thread render(renderLoop, std::ref(win), std::ref(tabs), std::ref(gpu), std::ref(session), std::ref(inputs), std::cref(opt), std::ref(font), std::cref(quit), std::ref(exitCode));
     win.runMessageLoop();
     quit = true;
     requestFrame();
@@ -206,6 +236,7 @@ static int runWindow(const Options& opt) {
     tabs.closeAll();
     tabs.list.clear();
     tabs.closed.clear();
+    session.end();
     return exitCode;
 }
 
