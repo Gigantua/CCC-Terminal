@@ -2,6 +2,9 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 #include "cells_ps_spv.h"
@@ -14,26 +17,79 @@ public:
     static constexpr size_t ATLAS_BYTES = 32 << 20;
     enum Slot { CELLS, TEXELS, PICTURES, SLOTS };
 
+    using MakeSurface = VkSurfaceKHR (*)(VkInstance, void*);
+
+    Gpu() = default;
+    Gpu& operator=(Gpu&&) = default;
     ~Gpu() { destroy(); }
 
-    bool init(const std::vector<const char*>& surfaceExtensions, VkSurfaceKHR (*makeSurface)(VkInstance, void*), void* window, uint32_t w, uint32_t h) {
+    // Everything that needs no window, so it can run while the window is still being made.
+    bool start(const std::vector<const char*>& surfaceExtensions, const std::filesystem::path& pipelineCache) {
+        instanceExtensions = surfaceExtensions;
+        cacheFile = pipelineCache;
+        return createInstance() && pickDevice() && createDevice() && createDeviceObjects();
+    }
+
+    bool attach(MakeSurface make, void* window, uint32_t w, uint32_t h) {
+        makeSurface = make;
+        windowHandle = window;
+        width = w;
+        height = h;
+        surface = make(instance, window);
+        if (!surface) return false;
+        VkBool32 present = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &present);
+        VkFormat assumed = format;
+        format = surfaceFormat();
+        if (!present || format != assumed) {
+            destroyDevice();
+            if (!pickDevice() || !createDevice() || !createDeviceObjects()) return false;
+        }
+        return createSwapchain();
+    }
+
+    // True after a driver reset (TDR), a removed GPU or a lost surface: every Vulkan object is dead.
+    bool lost() const { return deviceLost; }
+
+    // Builds everything again on the same window. Fails while the driver is still coming back; call again later.
+    bool recover() {
+        std::vector<const char*> extensions = instanceExtensions;
+        std::filesystem::path cache = cacheFile;
+        MakeSurface make = makeSurface;
+        void* window = windowHandle;
+        uint32_t w = width, h = height;
+        bool vsync = vsyncOn;
+        destroy();
+        *this = Gpu();
+        vsyncOn = vsync;
+        if (start(extensions, cache) && attach(make, window, w, h)) return true;
+        destroy();
+        *this = Gpu();
+        instanceExtensions = extensions;
+        cacheFile = cache;
+        makeSurface = make;
+        windowHandle = window;
+        width = w;
+        height = h;
+        vsyncOn = vsync;
+        deviceLost = true;
+        return false;
+    }
+
+    // FIFO waits for the display by itself; other modes leave the pacing to the caller.
+    bool pacesItself() const { return presentMode == VK_PRESENT_MODE_FIFO_KHR; }
+
+    bool createInstance() {
         VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
         app.pApplicationName = "ccc";
         app.apiVersion = VK_API_VERSION_1_1;
-        std::vector<const char*> extensions = surfaceExtensions;
+        std::vector<const char*> extensions = instanceExtensions;
         extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
         VkInstanceCreateInfo ic = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
         ic.pApplicationInfo = &app;
         ic.enabledExtensionCount = (uint32_t)extensions.size();
         ic.ppEnabledExtensionNames = extensions.data();
-        if (vkCreateInstance(&ic, nullptr, &instance) != VK_SUCCESS) return false;
-        surface = makeSurface(instance, window);
-        if (!surface || !pickDevice() || !createDevice()) return false;
-        width = w;
-        height = h;
-        if (!createRenderPass() || !createPipeline() || !createFrames() || !createSwapchain()) return false;
-        atlasBuffer = createBuffer(ATLAS_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        return atlasBuffer.mapped != nullptr;
+        return vkCreateInstance(&ic, nullptr, &instance) == VK_SUCCESS;
     }
 
     void resize(uint32_t w, uint32_t h) {
@@ -44,8 +100,9 @@ public:
     }
 
     void beginFrame() {
+        if (deviceLost) return;
         Frame& f = frames[frame];
-        vkWaitForFences(device, 1, &f.fence, VK_TRUE, UINT64_MAX);
+        check(vkWaitForFences(device, 1, &f.fence, VK_TRUE, UINT64_MAX));
     }
 
     void* upload(Slot slot, size_t bytes) {
@@ -54,6 +111,7 @@ public:
         if (bytes > b.capacity) {
             release(b);
             b = createBuffer(bytes * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            if (!b.mapped) deviceLost = true;
         }
         return b.mapped;
     }
@@ -64,9 +122,10 @@ public:
 
     uint32_t* atlas() const { return static_cast<uint32_t*>(atlasBuffer.mapped); }
 
-    void waitIdle() { if (device) vkDeviceWaitIdle(device); }
+    void waitIdle() { if (device) check(vkDeviceWaitIdle(device)); }
 
     void draw(const GpuConstants& k, bool vsync, const std::string& shot = std::string()) {
+        if (deviceLost) return;
         if (vsync != vsyncOn) { vsyncOn = vsync; stale = true; }
         if (stale && !createSwapchain()) return;
         if (!width || !height) return;
@@ -74,6 +133,7 @@ public:
         uint32_t image = 0;
         VkResult acquired = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &image);
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) { stale = true; return; }
+        if (!check(acquired)) return;
         vkResetFences(device, 1, &f.fence);
         std::memcpy(f.constants.mapped, &k, sizeof k);
         upload(TEXELS, 0);
@@ -112,7 +172,8 @@ public:
         si.pCommandBuffers = &cmd;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &targets[image].rendered;
-        vkQueueSubmit(queue, 1, &si, f.fence);
+        // A failed submit never signals the fence, and the next frame would wait for it forever: start over.
+        if (vkQueueSubmit(queue, 1, &si, f.fence) != VK_SUCCESS) { deviceLost = true; release(readback); return; }
         if (readback.mapped) {
             vkWaitForFences(device, 1, &f.fence, VK_TRUE, UINT64_MAX);
             writeShot(shot, readback);
@@ -126,6 +187,7 @@ public:
         pi.pImageIndices = &image;
         VkResult presented = vkQueuePresentKHR(queue, &pi);
         if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) stale = true;
+        else check(presented);
         frame = (frame + 1) % FRAMES;
     }
 
@@ -152,6 +214,12 @@ private:
         VkSemaphore rendered = VK_NULL_HANDLE;
     };
 
+    std::vector<const char*> instanceExtensions;
+    std::filesystem::path cacheFile;
+    MakeSurface makeSurface = nullptr;
+    void* windowHandle = nullptr;
+    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    bool deviceLost = false;
     VkInstance instance = VK_NULL_HANDLE;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -171,9 +239,16 @@ private:
     Frame frames[FRAMES];
     Buffer atlasBuffer;
     uint32_t frame = 0, width = 0, height = 0;
-    bool stale = false, vsyncOn = true;
+    bool stale = false, vsyncOn = true, cacheValid = false;
 
+    bool check(VkResult r) {
+        if (r == VK_ERROR_DEVICE_LOST || r == VK_ERROR_SURFACE_LOST_KHR) deviceLost = true;
+        return r >= 0;
+    }
+
+    // Without a surface yet any graphics queue will do; attach() checks it can show in the window.
     bool pickDevice() {
+        physical = VK_NULL_HANDLE;
         uint32_t n = 0;
         vkEnumeratePhysicalDevices(instance, &n, nullptr);
         std::vector<VkPhysicalDevice> devices(n);
@@ -185,8 +260,8 @@ private:
             std::vector<VkQueueFamilyProperties> qs(qn);
             vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, qs.data());
             for (uint32_t q = 0; q < qn; ++q) {
-                VkBool32 present = VK_FALSE;
-                vkGetPhysicalDeviceSurfaceSupportKHR(d, q, surface, &present);
+                VkBool32 present = surface ? VK_FALSE : VK_TRUE;
+                if (surface) vkGetPhysicalDeviceSurfaceSupportKHR(d, q, surface, &present);
                 if (!(qs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !present) continue;
                 VkPhysicalDeviceProperties props;
                 vkGetPhysicalDeviceProperties(d, &props);
@@ -218,14 +293,65 @@ private:
         dc.ppEnabledExtensionNames = extensions.data();
         if (vkCreateDevice(physical, &dc, nullptr, &device) != VK_SUCCESS) return false;
         vkGetDeviceQueue(device, family, 0, &queue);
+        return true;
+    }
+
+    VkFormat surfaceFormat() {
         uint32_t n = 0;
         vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(n);
         vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &n, formats.data());
-        format = formats.empty() ? VK_FORMAT_B8G8R8A8_UNORM : formats[0].format;
+        VkFormat chosen = formats.empty() ? VK_FORMAT_B8G8R8A8_UNORM : formats[0].format;
         for (const VkSurfaceFormatKHR& f : formats)
-            if (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) { format = f.format; break; }
-        return true;
+            if (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) { chosen = f.format; break; }
+        return chosen;
+    }
+
+    bool createDeviceObjects() {
+        if (!createRenderPass() || !createPipeline() || !createFrames()) return false;
+        atlasBuffer = createBuffer(ATLAS_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        return atlasBuffer.mapped != nullptr;
+    }
+
+    // The file starts with the driver version, so a driver update or another GPU starts a fresh cache.
+    VkPipelineCache loadPipelineCache() {
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(physical, &props);
+        std::vector<char> data;
+        if (std::ifstream in{ cacheFile, std::ios::binary }) data.assign(std::istreambuf_iterator<char>(in), {});
+        uint32_t header[4] = {};
+        if (data.size() >= 4 + 32) std::memcpy(header, data.data() + 4, sizeof header);
+        cacheValid = data.size() >= 4 + 32 && std::memcmp(data.data(), &props.driverVersion, 4) == 0 && header[2] == props.vendorID &&
+                     header[3] == props.deviceID && std::memcmp(data.data() + 4 + 16, props.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+        VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+        if (cacheValid) {
+            ci.initialDataSize = data.size() - 4;
+            ci.pInitialData = data.data() + 4;
+        }
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        if (vkCreatePipelineCache(device, &ci, nullptr, &cache) != VK_SUCCESS) cache = VK_NULL_HANDLE;
+        return cache;
+    }
+
+    void savePipelineCache(VkPipelineCache cache) {
+        if (!cache || cacheValid || cacheFile.empty()) return;
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(physical, &props);
+        size_t n = 0;
+        if (vkGetPipelineCacheData(device, cache, &n, nullptr) != VK_SUCCESS || !n) return;
+        std::vector<char> data(4 + n);
+        std::memcpy(data.data(), &props.driverVersion, 4);
+        if (vkGetPipelineCacheData(device, cache, &n, data.data() + 4) != VK_SUCCESS) return;
+        std::error_code ec;
+        std::filesystem::create_directories(cacheFile.parent_path(), ec);
+        std::filesystem::path temp = cacheFile;
+        temp += "." + std::to_string(std::random_device{}()) + ".tmp";
+        {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            out.write(data.data(), (std::streamsize)(4 + n));
+            if (!out) return;
+        }
+        std::filesystem::rename(temp, cacheFile, ec);
     }
 
     bool createRenderPass() {
@@ -324,7 +450,10 @@ private:
         pc.pDynamicState = &ds;
         pc.layout = layout;
         pc.renderPass = pass;
-        bool ok = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pc, nullptr, &pipeline) == VK_SUCCESS;
+        VkPipelineCache cache = loadPipelineCache();
+        bool ok = vkCreateGraphicsPipelines(device, cache, 1, &pc, nullptr, &pipeline) == VK_SUCCESS;
+        if (ok) savePipelineCache(cache);
+        if (cache) vkDestroyPipelineCache(device, cache, nullptr);
         vkDestroyShaderModule(device, vs, nullptr);
         vkDestroyShaderModule(device, ps, nullptr);
         return ok;
@@ -385,10 +514,14 @@ private:
         vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &n, nullptr);
         std::vector<VkPresentModeKHR> modes(n);
         vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &n, modes.data());
+        auto offered = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
         VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-        if (!vsyncOn)
-            for (VkPresentModeKHR wanted : { VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR })
-                if (mode == VK_PRESENT_MODE_FIFO_KHR && std::find(modes.begin(), modes.end(), wanted) != modes.end()) mode = wanted;
+        if (!vsyncOn) mode = offered(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : offered(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR : mode;
+#ifdef _WIN32
+        // NVIDIA builds a DXGI-backed swapchain for FIFO, 300+ ms on every create: most of the time to the first frame.
+        // MAILBOX never tears either, and the render loop waits for the compositor after each frame instead.
+        else if (offered(VK_PRESENT_MODE_MAILBOX_KHR)) mode = VK_PRESENT_MODE_MAILBOX_KHR;
+#endif
         VkSwapchainCreateInfoKHR sc = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
         sc.surface = surface;
         sc.minImageCount = caps.maxImageCount ? (std::min)(caps.minImageCount + 1, caps.maxImageCount) : caps.minImageCount + 1;
@@ -403,7 +536,8 @@ private:
         sc.clipped = VK_TRUE;
         sc.oldSwapchain = swapchain;
         VkSwapchainKHR next = VK_NULL_HANDLE;
-        if (vkCreateSwapchainKHR(device, &sc, nullptr, &next) != VK_SUCCESS) return false;
+        if (!check(vkCreateSwapchainKHR(device, &sc, nullptr, &next))) return false;
+        presentMode = mode;
         destroyTargets();
         if (swapchain) vkDestroySwapchainKHR(device, swapchain, nullptr);
         swapchain = next;
@@ -513,6 +647,14 @@ private:
 
     void destroy() {
         if (!instance) return;
+        destroyDevice();
+        if (surface) vkDestroySurfaceKHR(instance, surface, nullptr);
+        surface = VK_NULL_HANDLE;
+        vkDestroyInstance(instance, nullptr);
+        instance = VK_NULL_HANDLE;
+    }
+
+    void destroyDevice() {
         if (device) {
             vkDeviceWaitIdle(device);
             destroyTargets();
@@ -532,8 +674,15 @@ private:
             vkDestroyRenderPass(device, pass, nullptr);
             vkDestroyDevice(device, nullptr);
         }
-        if (surface) vkDestroySurfaceKHR(instance, surface, nullptr);
-        vkDestroyInstance(instance, nullptr);
-        instance = VK_NULL_HANDLE;
+        for (Frame& f : frames) f = Frame();
+        device = VK_NULL_HANDLE;
+        swapchain = VK_NULL_HANDLE;
+        pass = VK_NULL_HANDLE;
+        setLayout = VK_NULL_HANDLE;
+        layout = VK_NULL_HANDLE;
+        pipeline = VK_NULL_HANDLE;
+        pool = VK_NULL_HANDLE;
+        commands = VK_NULL_HANDLE;
+        frame = 0;
     }
 };

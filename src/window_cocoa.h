@@ -65,6 +65,8 @@ public:
 
     static bool loadVulkan() { return true; }
 
+    static void waitForCompositor() {}
+
     static std::vector<const char*> surfaceExtensions() { return { VK_EXT_METAL_SURFACE_EXTENSION_NAME }; }
 
     static VkSurfaceKHR makeSurface(VkInstance instance, void* self) {

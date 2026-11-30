@@ -86,6 +86,7 @@ inline uint32_t uploadPictures(const Console::Frame& f, const FontMetrics& m, Gp
     size_t top = layout(gpu.resident(Gpu::TEXELS), offsets);
     if (top > 2 * needed) { gpu.resident(Gpu::TEXELS).clear(); top = layout(gpu.resident(Gpu::TEXELS), offsets); }
     uint32_t* out = static_cast<uint32_t*>(gpu.upload(Gpu::TEXELS, top * 4));
+    if (!out) return 0;
     std::unordered_map<uint64_t, uint32_t>& resident = gpu.resident(Gpu::TEXELS);
     if (resident.empty()) layout(resident, offsets);
     std::unordered_map<uint64_t, uint32_t> kept;
@@ -104,8 +105,9 @@ inline uint32_t uploadPictures(const Console::Frame& f, const FontMetrics& m, Gp
         list.push_back({ q.col * m.cellW + q.offX, q.row * m.cellH + q.offY, w, h, offset, (uint32_t)q.bitmap->width,
                          (uint32_t)q.srcX, (uint32_t)q.srcY, (uint32_t)q.srcW, (uint32_t)q.srcH, q.z, 0 });
     }
-    if (list.empty()) return 0;
-    std::memcpy(gpu.upload(Gpu::PICTURES, list.size() * sizeof(GpuPicture)), list.data(), list.size() * sizeof(GpuPicture));
+    void* to = list.empty() ? nullptr : gpu.upload(Gpu::PICTURES, list.size() * sizeof(GpuPicture));
+    if (!to) return 0;
+    std::memcpy(to, list.data(), list.size() * sizeof(GpuPicture));
     return (uint32_t)list.size();
 }
 

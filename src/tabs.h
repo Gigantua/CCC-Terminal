@@ -42,6 +42,7 @@ public:
         s.exe = os::selfPath();
         s.cmdline = quoteArg(s.exe) + " --tab" + args;
         s.dir = dir;
+        cwdText = dir;
         s.in = childIn;
         s.out = childOut;
         s.hidden = true;
@@ -343,6 +344,12 @@ public:
         width = w;
         height = h;
         for (auto& t : list) t->size(w, h);
+    }
+
+    std::vector<std::string> folders() {
+        std::vector<std::string> out;
+        for (auto& t : list) out.push_back(t->cwd());
+        return out;
     }
 
     std::vector<StripTab> stripTabs() {
