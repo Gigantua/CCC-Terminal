@@ -252,7 +252,12 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         std::string title = tab->title();
         if (title != shownTitle) { win.setTitle(title); shownTitle = title; }
         const screen::View& view = tab->shown;
-        if (!view.frame.cols || win.minimized()) continue;
+        if (!view.frame.cols) continue;
+        // Minimized: nothing to draw, and no cursor blink to wake up for until the window is restored.
+        if (win.minimized()) {
+            blinking = false;
+            continue;
+        }
         win.setPointer(pointerNamed(view.frame.pointer));
         gpu.resize(w, h);
         gpu.beginFrame();
@@ -340,6 +345,7 @@ static int runWindow(const Options& opt) {
     os::Thread render([&] {
         renderLoop(win, tabs, renderer, handover, go, session, inputs, opt, font, quit, exitCode);
         renderEnded.set_value();
+        win.renderEnded();
     });
     std::filesystem::path settingsFile = WindowSettings::path();
     std::filesystem::path pipelineCache = settingsFile.empty() ? settingsFile : settingsFile.parent_path() / "pipeline.bin";
@@ -450,7 +456,11 @@ static int run(const std::vector<std::string>& args) {
         t.lineWrap = opt.lineWrap;
         t.exitAfterRun = opt.exitAfterRun;
         t.run = opt.run;
-        return TabProcess().run(t);
+        // Ends without destructors: the console server's thread serves console programs for the life of the process
+        // and would otherwise run on into the freed server. Everything the window needs was sent before run returns.
+        int code = (new TabProcess)->run(t);
+        std::fflush(nullptr);
+        _exit(code);
     }
     // A desktop launcher or systemd starts ccc with stdin on /dev/null and stdout on the journal: open the window.
     opt.detached = os::detachedStart();

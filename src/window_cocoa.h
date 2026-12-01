@@ -156,6 +156,8 @@ public:
 
     bool maximized() const { return zoomed; }
     bool minimized() const { return false; }
+    // Only Windows waits on an event for the render thread's end; here finish() waits on the future.
+    void renderEnded() {}
 
     static unsigned systemDpi() { return 96; }
 

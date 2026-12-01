@@ -217,19 +217,22 @@ public:
 
     // Waits for the render thread, serving messages meanwhile: it may send some. False (and detached) if it has not
     // ended within the limit.
-    bool finish(os::Thread& render, std::future<void>& done, std::chrono::milliseconds limit) {
-        // The render thread is a pooled one that lives on: its job's end is the done future, checked between messages.
+    // The render job calls this as it ends: the render thread is a pooled one that lives on, so finish() waits for this.
+    void renderEnded() { SetEvent(renderDone); }
+
+    // Keeps the window answering while the render thread ends; false (and detached) if it has not within the limit.
+    bool finish(os::Thread& render, std::future<void>&, std::chrono::milliseconds limit) {
         ULONGLONG end = winx::tickCount64() + (ULONGLONG)limit.count();
-        while (done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        for (;;) {
             ULONGLONG now = winx::tickCount64();
-            if (now >= end) {
+            DWORD r = MsgWaitForMultipleObjects(1, &renderDone, FALSE, now < end ? (DWORD)(end - now) : 0, QS_ALLINPUT);
+            if (r == WAIT_OBJECT_0) break;
+            if (r != WAIT_OBJECT_0 + 1) {
                 render.detach();
                 return false;
             }
-            if (MsgWaitForMultipleObjects(0, nullptr, FALSE, (DWORD)(std::min)(end - now, (ULONGLONG)5), QS_ALLINPUT) == WAIT_OBJECT_0) {
-                MSG msg;
-                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-            }
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         }
         render.join();
         return true;
@@ -287,10 +290,16 @@ public:
         // skip the input method and accessibility set-up before the first paint, and takes the focus after the first
         // frame only where that show would have taken it: an ordinary show, and the foreground unchanged since start.
         passive = (si.dwFlags & STARTF_USESHOWWINDOW) && show != SW_SHOWNORMAL && show != SW_SHOW && show != SW_SHOWDEFAULT && show != SW_SHOWMAXIMIZED;
+        // What the frame adds to the client area, measured while the window is still in its normal state.
+        RECT outer, inner;
+        GetWindowRect(hwnd, &outer);
+        GetClientRect(hwnd, &inner);
+        int frameW = (outer.right - outer.left) - inner.right, frameH = (outer.bottom - outer.top) - inner.bottom;
         if (restore && MonitorFromRect(restore, MONITOR_DEFAULTTONULL)) {
             WINDOWPLACEMENT wp = { sizeof(wp) };
             wp.rcNormalPosition = *restore;
-            wp.showCmd = minimized ? SW_SHOWMINNOACTIVE : restoreMaximized && !passive ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
+            bool maximize = (restoreMaximized || show == SW_SHOWMAXIMIZED) && !passive;
+            wp.showCmd = show == SW_HIDE ? SW_HIDE : minimized ? SW_SHOWMINNOACTIVE : maximize ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
             SetWindowPlacement(hwnd, &wp);
         }
         else {
@@ -302,9 +311,9 @@ public:
         GetClientRect(hwnd, &client);
         iconic = IsIconic(hwnd) != 0;
         // Started minimized: the client area is empty until the window is restored, but the tabs need a size to start
-        // their shells (and run --run). Use the size it was made for; the first restore corrects it.
-        width = iconic ? (saved.hasRect ? saved.rect.right - saved.rect.left : clientW) : client.right;
-        height = iconic ? (saved.hasRect ? saved.rect.bottom - saved.rect.top : clientH) : client.bottom;
+        // their shells (and run --run): the client size of the restored window.
+        width = iconic ? (saved.hasRect ? saved.rect.right - saved.rect.left - frameW : inner.right) : client.right;
+        height = iconic ? (saved.hasRect ? saved.rect.bottom - saved.rect.top - frameH : inner.bottom) : client.bottom;
         DragAcceptFiles(hwnd, TRUE);
         if (passive) activated = true;
         else SetTimer(hwnd, ACTIVATE_TIMER, ACTIVATE_MS, nullptr);
@@ -377,6 +386,7 @@ private:
     std::atomic<bool> fullscreen{ false };
     bool activated = false, passive = false;
     std::atomic<bool> iconic{ false };
+    HANDLE renderDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     // The foreground window when ccc started (the Window is made at the start of runWindow, before the window is).
     HWND startForeground = GetForegroundWindow();
     wchar_t highSurrogate = 0;

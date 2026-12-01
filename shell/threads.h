@@ -3,6 +3,7 @@
 // parks and takes the next one, so programs and tabs that come and go do not create a thread each time.
 // The reason is Windows XP: there the static C runtime cannot free its per-thread data when a thread ends (no fiber
 // local storage), so every ended thread leaks. The same code runs on every platform.
+#include <cassert>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -96,13 +97,15 @@ public:
     explicit Thread(F&& f) : done(ThreadPool::instance().run(std::function<void()>(std::forward<F>(f)))) {}
     Thread(Thread&& o) noexcept : done(std::move(o.done)) {}
     Thread& operator=(Thread&& o) noexcept {
+        assert(!done && "a running Thread is overwritten: join or detach it first");
         done = std::move(o.done);
         return *this;
     }
     Thread(const Thread&) = delete;
     Thread& operator=(const Thread&) = delete;
-    // Unlike std::thread, a Thread still running when destroyed is let go, as if detached.
-    ~Thread() = default;
+    // std::thread ends the program when a running thread is destroyed; this asserts in debug builds and lets it go
+    // otherwise. Detach explicitly what is meant to run on.
+    ~Thread() { assert(!done && "a running Thread is destroyed: join or detach it first"); }
 
     bool joinable() const { return done != nullptr; }
     void join() {

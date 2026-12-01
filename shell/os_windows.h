@@ -585,6 +585,13 @@ inline std::vector<wchar_t> environmentBlock(const EnvList& env) {
 }
 
 inline bool spawn(const Spawn& s, Process& p, int& error) {
+    // Without attribute lists (Windows XP) the child inherits every inheritable handle in the process, so the copies
+    // made here for one child must not exist while another child starts (the left side of a pipe would keep the right
+    // side's input open): one spawn at a time then.
+    winx::AttributeList attributes(1);
+    static std::mutex alone;
+    std::unique_lock<std::mutex> serial(alone, std::defer_lock);
+    if (!attributes.get()) serial.lock();
     HANDLE in = inheritable(s.in), out = inheritable(s.out), err = s.err == s.out ? out : inheritable(s.err);
     STARTUPINFOEXW si = {};
     si.StartupInfo.cb = sizeof(si);
@@ -596,8 +603,7 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     int count = 0;
     for (HANDLE h : { in, out, err })
         if (h && std::find(list, list + count, h) == list + count) list[count++] = h;
-    // The child inherits only these handles. Without attribute lists (Windows XP) it inherits every inheritable one.
-    winx::AttributeList attributes(1);
+    // The child inherits only these handles.
     DWORD flags = CREATE_UNICODE_ENVIRONMENT | (s.noConsole ? DETACHED_PROCESS : s.hidden ? CREATE_NO_WINDOW : 0);
     if (attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, count * sizeof(HANDLE))) {
         si.lpAttributeList = attributes.get();
