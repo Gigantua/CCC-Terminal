@@ -52,7 +52,7 @@ public:
         os::close(childIn);
         os::close(childOut);
         if (!ok) return false;
-        reader = std::thread(&Tab::readLoop, this);
+        reader = os::Thread([this] { readLoop(); });
         return true;
     }
 
@@ -67,7 +67,7 @@ public:
         if (reader.joinable()) reader.join();
         handedOff = false;
         activity = false;
-        reader = std::thread(&Tab::readLoop, this);
+        reader = os::Thread([this] { readLoop(); });
         Packet p(Msg::Attach);
         channel.send(p);
     }
@@ -128,7 +128,7 @@ public:
 private:
     Channel channel;
     os::Process process;
-    std::thread reader;
+    os::Thread reader;
     std::mutex m;
     screen::View pending;
     bool fresh = false;
@@ -188,7 +188,8 @@ struct ClosedTab {
 inline void endInBackground(std::unique_ptr<Tab> t) {
     if (!t) return;
     t->close();
-    std::thread([dying = std::move(t)] {}).detach();
+    // The pooled thread ends the tab: its job, holding the only reference, is destroyed there.
+    os::Thread([dying = std::shared_ptr<Tab>(std::move(t))] {}).detach();
 }
 
 class Tabs {

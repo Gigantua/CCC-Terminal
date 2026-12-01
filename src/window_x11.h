@@ -175,7 +175,7 @@ public:
     }
 
     // False (and detached) if the render thread has not ended within the limit.
-    bool finish(std::thread& render, std::future<void>& done, std::chrono::milliseconds limit) {
+    bool finish(os::Thread& render, std::future<void>& done, std::chrono::milliseconds limit) {
         if (done.wait_for(limit) != std::future_status::ready) {
             render.detach();
             return false;

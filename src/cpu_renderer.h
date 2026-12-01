@@ -33,7 +33,7 @@ public:
             stopping = true;
         }
         poolSignal.notify_all();
-        for (std::thread& t : workers) t.join();
+        for (os::Thread& t : workers) t.join();
         std::free(atlasTexels);
     }
 
@@ -131,7 +131,7 @@ private:
     uint32_t atlasTiles = 0;
     const GpuPicture* pictureList = nullptr;
 
-    std::vector<std::thread> workers;
+    std::vector<os::Thread> workers;
     std::mutex poolMutex;
     std::condition_variable poolSignal, poolDone;
     uint64_t generation = 0;
@@ -189,7 +189,7 @@ private:
             return;
         }
         if (workers.empty())
-            for (unsigned i = 1; i < (std::min)(cores, 16u); ++i) workers.emplace_back(&CpuRenderer::work, this);
+            for (unsigned i = 1; i < (std::min)(cores, 16u); ++i) workers.emplace_back([this] { work(); });
         {
             std::lock_guard<std::mutex> l(poolMutex);
             nextRow = 0;

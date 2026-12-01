@@ -35,10 +35,10 @@ public:
         active = mainBuffer;
         pseudo = { nullptr, device.reference, GetCurrentProcess() };
         HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        std::thread([this, ready] { pumpWindow(ready); }).detach();
+        os::Thread([this, ready] { pumpWindow(ready); }).detach();
         WaitForSingleObject(ready, 5000);
         CloseHandle(ready);
-        thread = std::thread([this] { run(); });
+        thread = os::Thread([this] { run(); });
         return true;
     }
 
@@ -374,7 +374,7 @@ private:
     condrv::Device device;
     condrv::PseudoConsole pseudo = {};
     HANDLE inputEvent = nullptr;
-    std::thread thread;
+    os::Thread thread;
     mutable std::mutex m;
     std::atomic<bool> live{ false };
     std::vector<Buffer*> buffers;

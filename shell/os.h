@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 #include "compat.h"
+#include "threads.h"
 
 namespace os {
 

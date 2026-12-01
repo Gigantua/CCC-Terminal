@@ -158,7 +158,7 @@ private:
 
 constexpr std::chrono::milliseconds QUIT_WAIT{ 3000 };
 
-static bool joinWithin(std::thread& t, std::future<void>& done) {
+static bool joinWithin(os::Thread& t, std::future<void>& done) {
     if (done.wait_for(QUIT_WAIT) != std::future_status::ready) {
         t.detach();
         return false;
@@ -337,19 +337,19 @@ static int runWindow(const Options& opt) {
     // Each thread says when it ends, so quitting can stop waiting for one stuck in a driver call.
     std::promise<void> renderEnded, gpuEnded;
     std::future<void> renderDone = renderEnded.get_future(), gpuDone = gpuEnded.get_future();
-    std::thread render([&] {
+    os::Thread render([&] {
         renderLoop(win, tabs, renderer, handover, go, session, inputs, opt, font, quit, exitCode);
-        renderEnded.set_value_at_thread_exit();
+        renderEnded.set_value();
     });
     std::filesystem::path settingsFile = WindowSettings::path();
     std::filesystem::path pipelineCache = settingsFile.empty() ? settingsFile : settingsFile.parent_path() / "pipeline.bin";
     // CCC_GPU=0 keeps the CPU renderer: for broken drivers, and to test it.
     const char* gpuWanted = getenv("CCC_GPU");
     bool useGpu = !gpuWanted || strcmp(gpuWanted, "0") != 0;
-    std::thread gpuStart([&] {
+    os::Thread gpuStart([&] {
         struct Ended {
             std::promise<void>& p;
-            ~Ended() { p.set_value_at_thread_exit(); }
+            ~Ended() { p.set_value(); }
         } ended{ gpuEnded };
         // The driver loads its libraries under the process's loader lock, which the window and the font need as well:
         // start once the first frame is on screen.

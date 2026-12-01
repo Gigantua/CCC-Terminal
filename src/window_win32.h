@@ -214,19 +214,19 @@ public:
 
     // Waits for the render thread, serving messages meanwhile: it may send some. False (and detached) if it has not
     // ended within the limit.
-    bool finish(std::thread& render, std::future<void>&, std::chrono::milliseconds limit) {
-        HANDLE h = render.native_handle();
+    bool finish(os::Thread& render, std::future<void>& done, std::chrono::milliseconds limit) {
+        // The render thread is a pooled one that lives on: its job's end is the done future, checked between messages.
         ULONGLONG end = winx::tickCount64() + (ULONGLONG)limit.count();
-        for (;;) {
+        while (done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
             ULONGLONG now = winx::tickCount64();
-            DWORD r = MsgWaitForMultipleObjects(1, &h, FALSE, now < end ? (DWORD)(end - now) : 0, QS_ALLINPUT);
-            if (r == WAIT_OBJECT_0) break;
-            if (r != WAIT_OBJECT_0 + 1) {
+            if (now >= end) {
                 render.detach();
                 return false;
             }
-            MSG msg;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+            if (MsgWaitForMultipleObjects(0, nullptr, FALSE, (DWORD)(std::min)(end - now, (ULONGLONG)5), QS_ALLINPUT) == WAIT_OBJECT_0) {
+                MSG msg;
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+            }
         }
         render.join();
         return true;

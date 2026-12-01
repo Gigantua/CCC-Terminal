@@ -133,7 +133,7 @@ public:
         };
         term.onExit = [this] { quit = true; wakeFrame(); };
         term.onCloseKey = [this] { parkRequested = true; wakeFrame(); };
-        std::thread(&TabProcess::readLoop, this).detach();
+        os::Thread([this] { readLoop(); }).detach();
         term.start();
         loop();
         term.stop();

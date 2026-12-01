@@ -154,13 +154,13 @@ inline int Shell::spawn(const std::string& exe, const std::string& cmdline, Ctx&
         os::close(inWrite);
         return notRun(c, systemMessage(err));
     }
-    std::thread pump;
+    os::Thread pump;
     bool pumpConsole = false;
     if (outRead != os::NO_HANDLE) {
         Sink sink = pumpOut ? c.out : c.err;
         pumpConsole = sink.con && !sink.buf && !sink.discard;
         const os::Process* writer = pumpConsole && wait ? &process : nullptr;
-        pump = std::thread([outRead, sink, pumpConsole, writer] {
+        pump = os::Thread([outRead, sink, pumpConsole, writer] {
             if (pumpConsole) pumpToConsole(outRead, *sink.con, writer);
             else pumpToSink(outRead, sink);
             os::close(outRead);

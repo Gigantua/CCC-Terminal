@@ -87,7 +87,7 @@ public:
             fd = master;
             child = pid;
         }
-        emulation = std::thread([this, master, wakeRead] { pump(master, wakeRead); });
+        emulation = os::Thread([this, master, wakeRead] { pump(master, wakeRead); });
         return true;
     }
 
@@ -255,7 +255,7 @@ private:
     os::Handle wake = os::NO_HANDLE;
     pid_t child = -1;
     int lastMotion = -1;
-    std::thread emulation;
+    os::Thread emulation;
     std::wstring typeahead;
     std::string replies, outgoing;
     std::vector<std::function<void()>> outbox;
@@ -348,7 +348,7 @@ private:
 
     void pump(int master, int wakeRead) {
         Inbox in;
-        std::thread reading([master, wakeRead, &in] { readInto(master, wakeRead, in); });
+        os::Thread reading([master, wakeRead, &in] { readInto(master, wakeRead, in); });
         std::string batch;
         for (;;) {
             {
