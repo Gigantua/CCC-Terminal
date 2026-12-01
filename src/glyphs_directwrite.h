@@ -1,8 +1,5 @@
 #pragma once
-#include <d2d1.h>
-#include <dwrite_2.h>
-#include <wincodec.h>
-#include <wrl/client.h>
+#include "dwrite_compat.h"
 #include <array>
 #include <cmath>
 #include <string>
@@ -11,12 +8,8 @@
 #include "../shell/console.h"
 #include "boxdraw.h"
 
-#pragma comment(lib, "d2d1.lib")
-#pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
-
-using Microsoft::WRL::ComPtr;
 
 // Collects the glyph runs a text layout draws (after font fallback and shaping), so they can be rasterized without
 // Direct2D: its render target takes ~30 ms to create, longer than everything else before the first frame.
@@ -81,7 +74,9 @@ public:
     // Direct2D and WIC draw color glyphs (emoji) only, and start with the first one.
     bool init() {
         if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
-        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf())))) return false;
+        // dwrite.dll and d2d1.dll are looked up at run time: Windows XP has neither.
+        auto createFactory = winx::proc<HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**)>(L"dwrite.dll", "DWriteCreateFactory");
+        if (!createFactory || FAILED(createFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf())))) return false;
         dwrite.As(&dwrite2);
         return SUCCEEDED(dwrite->CreateRenderingParams(&rendering));
     }
@@ -235,8 +230,11 @@ private:
     // The bitmap and render target color glyphs are drawn into, made with the first one.
     bool colorTarget() {
         if (target) return true;
-        if (!d2d && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf()))) return false;
-        if (!wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return false;
+        if (!d2d) {
+            auto createFactory = winx::proc<HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**)>(L"d2d1.dll", "D2D1CreateFactory");
+            if (!createFactory || FAILED(createFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, reinterpret_cast<void**>(d2d.GetAddressOf())))) return false;
+        }
+        if (!wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(wic.ReleaseAndGetAddressOf())))) return false;
         if (FAILED(wic->CreateBitmap(MAX_CELLS * m.cellW, m.cellH, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap))) return false;
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
