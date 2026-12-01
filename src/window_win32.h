@@ -11,7 +11,8 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <shobjidl.h>
-#include <vulkan/vulkan.h>
+#include "vulkan_api.h"
+#include <mutex>
 #include <atomic>
 #include <cstring>
 #include <string>
@@ -40,6 +41,7 @@ public:
     static constexpr UINT_PTR DRAG_TIMER = 1;
     static constexpr UINT WM_PROGRESS = WM_APP + 1;
     static constexpr UINT WM_DROP_HOVER = WM_APP + 2;
+    static constexpr UINT WM_ACTIVATE_NOW = WM_APP + 3;
     static constexpr ULONG_PTR HANDOFF_DATA = 0x63636374;
     std::atomic<int> cellW{ 0 }, cellH{ 0 }, tabCount{ 1 }, closedCount{ 0 };
     std::atomic<int> hoverButton{ -1 }, pressedButton{ -1 };
@@ -64,20 +66,50 @@ public:
 
     static void adoptLoginEnvironment(bool) {}
 
-    static bool loadVulkan() { return SUCCEEDED(__HrLoadAllImportsForDll("vulkan-1.dll")); }
-
     // Paces a swapchain that does not wait for the display itself (MAILBOX) to the desktop's refresh.
     static void waitForCompositor() { DwmFlush(); }
 
     static std::vector<const char*> surfaceExtensions() { return { VK_KHR_WIN32_SURFACE_EXTENSION_NAME }; }
 
-    static VkSurfaceKHR makeSurface(VkInstance instance, void* self, const char*) {
+    static VkSurfaceKHR makeSurface(VkInstance instance, PFN_vkGetInstanceProcAddr getProc, void* self, const char*) {
+        auto create = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(getProc(instance, "vkCreateWin32SurfaceKHR"));
+        if (!create) return VK_NULL_HANDLE;
         VkWin32SurfaceCreateInfoKHR sc = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR };
         sc.hinstance = GetModuleHandleW(nullptr);
         sc.hwnd = static_cast<Window*>(self)->hwnd;
         VkSurfaceKHR s = VK_NULL_HANDLE;
-        return vkCreateWin32SurfaceKHR(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
+        return create(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
     }
+
+    // A frame drawn offscreen (by the software renderer, until the GPU takes over): kept for WM_PAINT and put into the
+    // window at once. Any thread may call it, also before the window exists: then the first WM_PAINT shows it.
+    static void showPixels(void* self, const void* bgra, uint32_t w, uint32_t h) {
+        Window* win = static_cast<Window*>(self);
+        {
+            std::lock_guard<std::mutex> l(win->pixelsMutex);
+            win->pixels.assign(static_cast<const uint32_t*>(bgra), static_cast<const uint32_t*>(bgra) + (size_t)w * h);
+            win->pixelsW = w;
+            win->pixelsH = h;
+        }
+        HWND hwnd = win->hwnd;
+        if (!hwnd) return;
+        HDC dc = GetDC(hwnd);
+        win->blitPixels(dc);
+        ReleaseDC(hwnd, dc);
+        GdiFlush();
+    }
+
+    // The GPU presents from now on: WM_PAINT must not draw over its frames.
+    void stopPixels() {
+        std::lock_guard<std::mutex> l(pixelsMutex);
+        pixels.clear();
+        pixels.shrink_to_fit();
+        pixelsW = pixelsH = 0;
+    }
+
+    // The window was shown without taking the focus, which takes Windows ~50 ms (input method and accessibility set-up)
+    // before the window gets its first paint. After the first frame is on screen it takes the focus.
+    void activate() { PostMessageW(hwnd, WM_ACTIVATE_NOW, 0, 0); }
 
     static void allowForeground(unsigned long pid) { AllowSetForegroundWindow((DWORD)pid); }
 
@@ -215,15 +247,24 @@ public:
         if (!hwnd) return false;
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        // No zoom-and-fade on opening: the first frame is ready at once, and the animation would show it small and faint
+        // for ~200 ms. Windows with animations turned off open the same way.
+        BOOL still = TRUE;
+        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &still, sizeof(still));
         useDarkMenus();
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         if (restore && MonitorFromRect(restore, MONITOR_DEFAULTTONULL)) {
             WINDOWPLACEMENT wp = { sizeof(wp) };
             wp.rcNormalPosition = *restore;
-            wp.showCmd = restoreMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+            wp.showCmd = restoreMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
             SetWindowPlacement(hwnd, &wp);
         }
-        else ShowWindow(hwnd, SW_SHOWDEFAULT);
+        else {
+            STARTUPINFOW si = { sizeof(si) };
+            GetStartupInfoW(&si);
+            bool asked = (si.dwFlags & STARTF_USESHOWWINDOW) && si.wShowWindow != SW_SHOWNORMAL && si.wShowWindow != SW_SHOW;
+            ShowWindow(hwnd, asked ? SW_SHOWDEFAULT : SW_SHOWNOACTIVATE);
+        }
         dpi = GetDpiForWindow(hwnd);
         RECT client;
         GetClientRect(hwnd, &client);
@@ -277,6 +318,22 @@ public:
 
 private:
     InputQueue* inputs = nullptr;
+    std::mutex pixelsMutex;
+    std::vector<uint32_t> pixels;
+    uint32_t pixelsW = 0, pixelsH = 0;
+
+    void blitPixels(HDC dc) {
+        std::lock_guard<std::mutex> l(pixelsMutex);
+        if (pixels.empty()) return;
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = (LONG)pixelsW;
+        bi.bmiHeader.biHeight = -(LONG)pixelsH;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        SetDIBitsToDevice(dc, 0, 0, pixelsW, pixelsH, 0, 0, 0, pixelsH, pixels.data(), &bi, DIB_RGB_COLORS);
+    }
     WINDOWPLACEMENT placement = { sizeof(placement) };
     std::atomic<bool> fullscreen{ false };
     wchar_t highSurrogate = 0;
@@ -709,16 +766,28 @@ private:
             SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
-        case WM_PAINT:
-            ValidateRect(hwnd, nullptr);
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            blitPixels(dc);
+            EndPaint(hwnd, &ps);
             requestFrame();
             return 0;
+        }
         case WM_ERASEBKGND: {
+            // A software frame paints the whole window in WM_PAINT: filling first would flash the background.
+            {
+                std::lock_guard<std::mutex> l(pixelsMutex);
+                if (!pixels.empty()) return 1;
+            }
             RECT r;
             GetClientRect(hwnd, &r);
             FillRect((HDC)wp, &r, backgroundBrush());
             return 1;
         }
+        case WM_ACTIVATE_NOW:
+            if (GetForegroundWindow() != hwnd && !SetForegroundWindow(hwnd)) SetActiveWindow(hwnd);
+            return 0;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
                 showPointer(!pointerHidden);

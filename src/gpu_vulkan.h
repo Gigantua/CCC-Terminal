@@ -1,5 +1,5 @@
 #pragma once
-#include <vulkan/vulkan.h>
+#include "vulkan_api.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -11,27 +11,28 @@
 #include <vector>
 #include "cells_ps_spv.h"
 #include "cells_vs_spv.h"
-#include "gpu_data.h"
+#include "renderer.h"
 
-class Gpu {
+class Gpu : public Renderer, private VulkanApi {
 public:
     static constexpr uint32_t FRAMES = 2;
-    static constexpr size_t ATLAS_BYTES = 32 << 20;
-    enum Slot { CELLS, TEXELS, PICTURES, SLOTS };
 
     // Makes the window's surface with the surface extension the instance was made with.
-    using MakeSurface = VkSurfaceKHR (*)(VkInstance, void*, const char* extension);
+    using MakeSurface = VkSurfaceKHR (*)(VkInstance, PFN_vkGetInstanceProcAddr, void* window, const char* extension);
 
     Gpu() = default;
     Gpu& operator=(Gpu&&) = default;
     ~Gpu() { destroy(); }
 
     // Everything that needs no window, so it can run while the window is still being made. surfaceExtensions are
-    // alternatives in order of preference; the first one the drivers offer is used.
-    bool start(const std::vector<const char*>& surfaceExtensions, const std::filesystem::path& pipelineCache) {
+    // alternatives in order of preference; the first one the drivers offer is used. gpuOnly skips CPU renderers (lavapipe,
+    // SwiftShader), which would be slower than ccc's own.
+    bool start(const VulkanLibrary& library, const std::vector<const char*>& surfaceExtensions, const std::filesystem::path& pipelineCache, bool gpuOnly = false) {
+        lib = library;
         instanceExtensions = surfaceExtensions;
         cacheFile = pipelineCache;
-        return createInstance() && pickDevice() && createDevice() && createDeviceObjects();
+        skipCpu = gpuOnly;
+        return loadGlobal(lib.getProc) && createInstance() && loadInstance(instance) && pickDevice() && createDevice() && createDeviceObjects();
     }
 
     bool attach(MakeSurface make, void* window, uint32_t w, uint32_t h) {
@@ -39,7 +40,8 @@ public:
         windowHandle = window;
         width = w;
         height = h;
-        surface = make(instance, window, surfaceExtension);
+        if (!vkCreateSwapchainKHR) return false;
+        surface = make(instance, vkGetInstanceProcAddr, window, surfaceExtension);
         if (!surface) return false;
         VkBool32 present = VK_FALSE;
         vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &present);
@@ -52,80 +54,45 @@ public:
         return createSwapchain();
     }
 
-#ifdef __linux__
-    static constexpr const char* UNAVAILABLE =
-        "Vulkan is not available.\n"
-        "If the graphics driver was just updated, restart the computer: the loaded kernel module does not match the new driver.\n"
-        "Without a working GPU driver, install Mesa's software renderer (vulkan-swrast, mesa-vulkan-drivers) "
-        "or put SwiftShader next to ccc (build_swiftshader.sh).";
+    bool gpu() const override { return true; }
+    const std::string& deviceName() const { return name; }
 
-    // A software Vulkan driver: SwiftShader next to the executable, then Mesa's lavapipe. Empty when the user picks the
-    // drivers (VK_DRIVER_FILES, VK_ICD_FILENAMES) or none is installed.
-    static std::string softwareDriver() {
-        if (getenv("VK_DRIVER_FILES") || getenv("VK_ICD_FILENAMES")) return std::string();
-        std::error_code ec;
-        std::filesystem::path exe = os::kernel::executablePath();
-        std::vector<std::filesystem::path> candidates;
-        if (!exe.empty()) candidates.push_back(exe.parent_path() / "vk_swiftshader_icd.json");
-        for (const char* dir : { "/usr/share/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/etc/vulkan/icd.d" })
-            for (const char* name : { "lvp_icd.json", "lvp_icd.x86_64.json", "lvp_icd.aarch64.json" }) candidates.push_back(std::filesystem::path(dir) / name);
-        for (const std::filesystem::path& p : candidates)
-            if (std::filesystem::is_regular_file(p, ec)) return p.string();
-        return std::string();
-    }
-
-    // After start() or attach() failed, e.g. with a GPU driver whose libraries and kernel module differ: starts again on a
-    // software driver. VK_DRIVER_FILES is set only while the instance is made, so programs in tabs still get the real
-    // drivers. Changing the environment races with threads that read it: call this only while no other thread does
-    // (startup, after the GPU thread has finished). recover() later runs on the system drivers; a software device is
-    // not reset by a GPU driver, so it does not get there in practice.
-    bool startSoftware(const std::vector<const char*>& surfaceExtensions, const std::filesystem::path& pipelineCache) {
-        std::string icd = softwareDriver();
-        if (icd.empty()) return false;
-        destroy();
-        *this = Gpu();
-        setenv("VK_DRIVER_FILES", icd.c_str(), 1);
-        bool ok = start(surfaceExtensions, pipelineCache);
-        unsetenv("VK_DRIVER_FILES");
-        if (ok) fprintf(stderr, "ccc: the GPU's Vulkan driver failed, drawing with the software driver %s\n", icd.c_str());
-        return ok;
-    }
-#else
-    static constexpr const char* UNAVAILABLE = "Vulkan is not available.";
-
-    bool startSoftware(const std::vector<const char*>&, const std::filesystem::path&) { return false; }
-#endif
-
-    // True after a driver reset (TDR), a removed GPU or a lost surface: every Vulkan object is dead.
-    bool lost() const { return deviceLost; }
+    bool lost() const override { return deviceLost; }
 
     // Builds everything again on the same window. Fails while the driver is still coming back; call again later.
-    bool recover() {
-        std::vector<const char*> extensions = instanceExtensions;
-        std::filesystem::path cache = cacheFile;
-        MakeSurface make = makeSurface;
-        void* window = windowHandle;
-        uint32_t w = width, h = height;
-        bool vsync = vsyncOn;
+    bool recover() override {
+        Gpu old;
+        std::swap(old.lib, lib);
+        std::swap(old.instanceExtensions, instanceExtensions);
+        std::swap(old.cacheFile, cacheFile);
+        old.makeSurface = makeSurface;
+        old.windowHandle = windowHandle;
+        old.skipCpu = skipCpu;
+        old.width = width;
+        old.height = height;
+        old.vsyncOn = vsyncOn;
         destroy();
-        *this = Gpu();
-        vsyncOn = vsync;
-        if (start(extensions, cache) && attach(make, window, w, h)) return true;
+        auto restore = [&] {
+            *this = Gpu();
+            lib = old.lib;
+            instanceExtensions = old.instanceExtensions;
+            cacheFile = old.cacheFile;
+            makeSurface = old.makeSurface;
+            windowHandle = old.windowHandle;
+            skipCpu = old.skipCpu;
+            width = old.width;
+            height = old.height;
+            vsyncOn = old.vsyncOn;
+        };
+        restore();
+        if (start(old.lib, old.instanceExtensions, old.cacheFile, old.skipCpu) && attach(old.makeSurface, old.windowHandle, old.width, old.height)) return true;
         destroy();
-        *this = Gpu();
-        instanceExtensions = extensions;
-        cacheFile = cache;
-        makeSurface = make;
-        windowHandle = window;
-        width = w;
-        height = h;
-        vsyncOn = vsync;
+        restore();
         deviceLost = true;
         return false;
     }
 
-    // FIFO waits for the display by itself; other modes leave the pacing to the caller.
-    bool pacesItself() const { return presentMode == VK_PRESENT_MODE_FIFO_KHR; }
+    bool pacesItself() const override { return presentMode == VK_PRESENT_MODE_FIFO_KHR; }
 
     bool createInstance() {
         VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
@@ -149,20 +116,20 @@ public:
         return vkCreateInstance(&ic, nullptr, &instance) == VK_SUCCESS;
     }
 
-    void resize(uint32_t w, uint32_t h) {
+    void resize(uint32_t w, uint32_t h) override {
         if (w == width && h == height) return;
         width = w;
         height = h;
         stale = true;
     }
 
-    void beginFrame() {
+    void beginFrame() override {
         if (deviceLost) return;
         Frame& f = frames[frame];
         check(vkWaitForFences(device, 1, &f.fence, VK_TRUE, UINT64_MAX));
     }
 
-    void* upload(Slot slot, size_t bytes) {
+    void* upload(Slot slot, size_t bytes) override {
         Buffer& b = frames[frame].slots[slot];
         bytes = (std::max)(bytes, (size_t)16);
         if (bytes > b.capacity) {
@@ -173,15 +140,13 @@ public:
         return b.mapped;
     }
 
-    std::unordered_map<uint64_t, uint32_t>& resident(Slot slot) { return frames[frame].slots[slot].resident; }
+    std::unordered_map<uint64_t, uint32_t>& resident(Slot slot) override { return frames[frame].slots[slot].resident; }
 
-    GpuCell* cells(size_t count) { return static_cast<GpuCell*>(upload(CELLS, count * sizeof(GpuCell))); }
+    uint32_t* atlas() const override { return static_cast<uint32_t*>(atlasBuffer.mapped); }
 
-    uint32_t* atlas() const { return static_cast<uint32_t*>(atlasBuffer.mapped); }
+    void waitIdle() override { if (device) check(vkDeviceWaitIdle(device)); }
 
-    void waitIdle() { if (device) check(vkDeviceWaitIdle(device)); }
-
-    void draw(const GpuConstants& k, bool vsync, const std::string& shot = std::string()) {
+    void draw(const GpuConstants& k, bool vsync, const std::string& shot = std::string()) override {
         if (deviceLost) return;
         if (vsync != vsyncOn) { vsyncOn = vsync; stale = true; }
         if (stale && !createSwapchain()) return;
@@ -197,23 +162,7 @@ public:
         upload(PICTURES, 0);
         bindResources(f);
         VkCommandBuffer cmd = f.cmd;
-        vkResetCommandBuffer(cmd, 0);
-        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
-        VkRenderPassBeginInfo rp = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-        rp.renderPass = pass;
-        rp.framebuffer = targets[image].framebuffer;
-        rp.renderArea.extent = extent;
-        vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &f.set, 0, nullptr);
-        VkViewport vp = { 0, 0, (float)extent.width, (float)extent.height, 0, 1 };
-        VkRect2D scissor = { {}, extent };
-        vkCmdSetViewport(cmd, 0, 1, &vp);
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
-        vkCmdEndRenderPass(cmd);
+        recordDraw(f, targets[image].framebuffer);
         Buffer readback;
         if (!shot.empty()) {
             readback = createBuffer((size_t)extent.width * extent.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -271,6 +220,9 @@ private:
         VkSemaphore rendered = VK_NULL_HANDLE;
     };
 
+    VulkanLibrary lib;
+    std::string name;
+    bool skipCpu = false;
     std::vector<const char*> instanceExtensions;
     const char* surfaceExtension = nullptr;
     std::filesystem::path cacheFile;
@@ -299,6 +251,36 @@ private:
     uint32_t frame = 0, width = 0, height = 0;
     bool stale = false, vsyncOn = true, cacheValid = false;
 
+    // Starts the frame's command buffer with the draw: one triangle that covers the target, the pixel shader does the rest.
+    void recordDraw(Frame& f, VkFramebuffer framebuffer) {
+        VkCommandBuffer cmd = f.cmd;
+        vkResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &bi);
+        VkRenderPassBeginInfo rp = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rp.renderPass = pass;
+        rp.framebuffer = framebuffer;
+        rp.renderArea.extent = extent;
+        vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &f.set, 0, nullptr);
+        VkViewport vp = { 0, 0, (float)extent.width, (float)extent.height, 0, 1 };
+        VkRect2D scissor = { {}, extent };
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+    }
+
+    uint32_t memoryType(uint32_t allowed, VkMemoryPropertyFlags want) {
+        VkPhysicalDeviceMemoryProperties mem;
+        vkGetPhysicalDeviceMemoryProperties(physical, &mem);
+        for (uint32_t i = 0; i < mem.memoryTypeCount; ++i)
+            if ((allowed & (1u << i)) && (mem.memoryTypes[i].propertyFlags & want) == want) return i;
+        return UINT32_MAX;
+    }
+
     bool check(VkResult r) {
         if (r == VK_ERROR_DEVICE_LOST || r == VK_ERROR_SURFACE_LOST_KHR) deviceLost = true;
         return r >= 0;
@@ -323,8 +305,9 @@ private:
                 if (!(qs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !present) continue;
                 VkPhysicalDeviceProperties props;
                 vkGetPhysicalDeviceProperties(d, &props);
+                if (skipCpu && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) break;
                 int score = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
-                if (score > best) { best = score; physical = d; family = q; }
+                if (score > best) { best = score; physical = d; family = q; name = props.deviceName; }
                 break;
             }
         }
@@ -634,12 +617,7 @@ private:
         if (vkCreateBuffer(device, &bc, nullptr, &b.buffer) != VK_SUCCESS) return Buffer();
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device, b.buffer, &req);
-        VkPhysicalDeviceMemoryProperties mem;
-        vkGetPhysicalDeviceMemoryProperties(physical, &mem);
-        VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        uint32_t type = UINT32_MAX;
-        for (uint32_t i = 0; i < mem.memoryTypeCount && type == UINT32_MAX; ++i)
-            if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & want) == want) type = i;
+        uint32_t type = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         VkMemoryAllocateInfo ma = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
         ma.allocationSize = req.size;
         ma.memoryTypeIndex = type;
@@ -674,7 +652,7 @@ private:
         vkUpdateDescriptorSets(device, 5, writes, 0, nullptr);
     }
 
-    static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst) {
+    void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst) {
         VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
         b.oldLayout = from;
         b.newLayout = to;

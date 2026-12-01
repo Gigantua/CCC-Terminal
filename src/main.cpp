@@ -1,5 +1,6 @@
 #include "../shell/cli.h"
 #include "glyphs.h"
+#include "cpu_renderer.h"
 #include "gpu_vulkan.h"
 #include "headless.h"
 #include "session.h"
@@ -7,6 +8,8 @@
 #include "tabs.h"
 #include "window.h"
 #include "handoff.h"
+#include <future>
+#include <memory>
 
 struct Options {
     bool vsync = true, exitAfterRun = false, lineWrap = true, fontGiven = false, sizeGiven = false, tab = false, adopting = false, detached = false;
@@ -29,10 +32,27 @@ struct FontChoice {
     float points = 12;
 };
 
-static void applyFont(const FontChoice& font, GlyphCache& glyphs, Gpu& gpu, Tabs& tabs, Window& win, unsigned dpi) {
-    gpu.waitIdle();
-    if (!glyphs.setFont(font.family, font.points * dpi / 72.0f)) return;
-    glyphs.attach(gpu.atlas(), (uint32_t)(Gpu::ATLAS_BYTES / ((size_t)glyphs.tileTexels() * 4)));
+// The font at a DPI, unless the glyph cache has it already: the render thread sets it before the window exists.
+class FontSetter {
+public:
+    bool set(GlyphCache& glyphs, const FontChoice& font, unsigned dpi) {
+        float pixels = font.points * dpi / 72.0f;
+        if (font.family == family && pixels == size) return true;
+        if (!glyphs.setFont(font.family, pixels)) return false;
+        family = font.family;
+        size = pixels;
+        return true;
+    }
+
+private:
+    std::string family;
+    float size = 0;
+};
+
+static void applyFont(const FontChoice& font, GlyphCache& glyphs, FontSetter& setter, Renderer& renderer, Tabs& tabs, Window& win, unsigned dpi) {
+    renderer.waitIdle();
+    if (!setter.set(glyphs, font, dpi)) return;
+    glyphs.attach(renderer.atlas(), (uint32_t)(Renderer::ATLAS_BYTES / ((size_t)glyphs.tileTexels() * 4)));
     const FontMetrics& m = glyphs.metrics();
     int barWidth = Strip::scaled(12, dpi);
     win.cellW = m.cellW;
@@ -99,18 +119,68 @@ static GpuConstants stripConstants(GpuConstants k, const Strip& strip, const scr
     return k;
 }
 
-static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, Session& session, InputQueue& inputs, const Options& opt, FontChoice& font, const std::atomic<bool>& quit, int& exitCode) {
+// The GPU, started in the background while the CPU draws, waiting for the render thread to take it over.
+class Handover {
+public:
+    void give(std::unique_ptr<Renderer> gpu) {
+        {
+            std::lock_guard<std::mutex> l(m);
+            ready = std::move(gpu);
+            waiting = true;
+        }
+        wakeFrame();
+    }
+
+    std::unique_ptr<Renderer> take() {
+        if (!waiting) return nullptr;
+        std::lock_guard<std::mutex> l(m);
+        waiting = false;
+        return std::move(ready);
+    }
+
+    // The first frame is on screen (or will never be: the window closed).
+    void shown() {
+        std::lock_guard<std::mutex> l(m);
+        if (!shownSet) { shownSet = true; firstFrame.set_value(); }
+    }
+
+    void waitShown() { shownFuture.wait(); }
+
+private:
+    std::promise<void> firstFrame;
+    std::shared_future<void> shownFuture = firstFrame.get_future().share();
+    bool shownSet = false;
+    std::mutex m;
+    std::unique_ptr<Renderer> ready;
+    std::atomic<bool> waiting{ false };
+};
+
+// Starts before the window: the glyph cache and the font take ~10 ms, done while the window and the tabs come up. go
+// says whether the window and the shell started.
+static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& current, Handover& handover, std::shared_future<bool> go, Session& session, InputQueue& inputs, const Options& opt, FontChoice& font, const std::atomic<bool>& quit, int& exitCode) {
     constexpr unsigned RECOVER_MS = 500;
     GlyphCache glyphs;
-    if (!glyphs.init()) return;
+    FontSetter setter;
+    bool ready = glyphs.init();
+    if (ready) setter.set(glyphs, font, Window::systemDpi());
+    if (!go.get() || !ready) return;
     unsigned appliedDpi = 0;
-    bool blinking = true;
+    bool blinking = true, firstFrame = true;
     std::string shownTitle;
     Console::Frame bar;
     int shownProgress = 0;
+    // The CPU renderer, kept until the GPU has drawn its first frame, so the window never goes blank in between.
+    std::unique_ptr<Renderer> retired;
     while (!quit) {
-        waitForChange(blinking, (std::min)(tabs.expireParked(), gpu.lost() ? RECOVER_MS : NO_LIMIT));
+        waitForChange(blinking, (std::min)(tabs.expireParked(), current->lost() ? RECOVER_MS : NO_LIMIT));
         if (quit) break;
+        if (std::unique_ptr<Renderer> next = handover.take()) {
+            if (appliedDpi) glyphs.moveAtlas(next->atlas());
+            retired = std::move(current);
+            current = std::move(next);
+            trace("handover to the GPU");
+        }
+        Renderer& gpu = *current;
         for (const TabHandoff& h : inputs.takeHandoffs()) tabs.adopt(h, h.index);
         for (const InputEvent& e : inputs.take()) handleTabEvent(e, tabs, opt, win);
         bool fontDirty = false;
@@ -125,7 +195,7 @@ static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, Session& session, Inpu
         }
         unsigned dpi = win.dpi;
         if (dpi != appliedDpi) { appliedDpi = dpi; fontDirty = true; }
-        if (fontDirty) applyFont(font, glyphs, gpu, tabs, win, dpi);
+        if (fontDirty) applyFont(font, glyphs, setter, gpu, tabs, win, dpi);
         win.tabCount = (int)tabs.list.size();
         win.closedCount = (int)tabs.closed.size();
         Strip strip = win.strip();
@@ -170,11 +240,21 @@ static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, Session& session, Inpu
         k.stripCols = bar.cols;
         k.pictureCount = screen::uploadPictures(view.frame, glyphs.metrics(), gpu);
         gpu.draw(k, opt.vsync, opt.shot);
+        if (firstFrame) {
+            firstFrame = false;
+            trace("first frame shown");
+            win.activate();
+            handover.shown();
+        }
+        if (retired && !gpu.lost()) {
+            win.stopPixels();
+            retired.reset();
+        }
         if (gpu.lost()) wakeFrame();
         else if (opt.vsync && !gpu.pacesItself()) Window::waitForCompositor();
         blinking = (focused && view.highlight.cursorRow >= 0) || view.frame.blinking;
     }
-    gpu.waitIdle();
+    current->waitIdle();
 }
 
 static int runWindow(const Options& opt) {
@@ -198,16 +278,38 @@ static int runWindow(const Options& opt) {
         saved.hasRect = true;
         saved.maximized = false;
     }
-    // Declared before the GPU so it is destroyed after it: a software driver's swapchain still talks to the display on destruction.
+    // Declared before the renderers so it is destroyed after them: a swapchain may still talk to the display on destruction.
     Window win;
-    // The GPU driver takes most of the startup time and needs no window: start it while the window and the shells come up.
-    Gpu gpu;
-    bool gpuStarted = false;
-    std::filesystem::path settingsFile = WindowSettings::path();
-    std::filesystem::path pipelineCache = settingsFile.empty() ? settingsFile : settingsFile.parent_path() / "pipeline.bin";
-    std::thread gpuStart([&] { gpuStarted = Window::loadVulkan() && gpu.start(Window::surfaceExtensions(), pipelineCache); });
+    // The CPU draws the first frames: it needs no driver, so the first frame is up as soon as the window and the shell
+    // are. The GPU's driver takes 150+ ms to start; it takes over once it can present. Without a GPU the CPU keeps drawing.
+    std::unique_ptr<Renderer> renderer = std::make_unique<CpuRenderer>(Window::showPixels, &win);
+    Handover handover;
+    std::promise<bool> started;
+    std::shared_future<bool> go = started.get_future().share();
+    std::atomic<bool> quit{ false };
+    int exitCode = 0;
     Tabs tabs;
     Session session;
+    std::thread render(renderLoop, std::ref(win), std::ref(tabs), std::ref(renderer), std::ref(handover), go, std::ref(session), std::ref(inputs), std::cref(opt), std::ref(font), std::cref(quit), std::ref(exitCode));
+    std::filesystem::path settingsFile = WindowSettings::path();
+    std::filesystem::path pipelineCache = settingsFile.empty() ? settingsFile : settingsFile.parent_path() / "pipeline.bin";
+    std::thread gpuStart([&] {
+        // The driver loads its libraries under the process's loader lock, which the window and the font need as well:
+        // start once the first frame is on screen.
+        handover.waitShown();
+        if (!go.get() || quit) return;
+        VulkanLibrary library = VulkanLibrary::system();
+        auto g = std::make_unique<Gpu>();
+        bool ok = library && g->start(library, Window::surfaceExtensions(), pipelineCache, true) && !quit &&
+                  g->attach(Window::makeSurface, &win, win.width, win.height);
+        trace(ok ? "gpu ready" : "no gpu: the CPU keeps drawing");
+        if (ok) handover.give(std::move(g));
+    });
+    auto stop = [&] {
+        quit = true;
+        handover.shown();
+        requestFrame();
+    };
     bool shellStarted = true;
     Session::Restored restored = remember && !opt.adopting ? Session::claimOrphans() : Session::Restored();
     if (opt.adopting) tabs.adopt(adopted, 0);
@@ -220,20 +322,21 @@ static int runWindow(const Options& opt) {
     else shellStarted = tabs.open(tabArgs(opt, true));
     if (remember) session.begin();
     bool created = win.create(clientW, clientH, inputs, saved);
-    gpuStart.join();
-    if (!created) return 1;
-    bool drawing = gpuStarted && gpu.attach(Window::makeSurface, &win, win.width, win.height);
-    // The GPU thread has finished and the render thread has not started: the software driver may set the environment.
-    if (!drawing && gpu.startSoftware(Window::surfaceExtensions(), pipelineCache)) drawing = gpu.attach(Window::makeSurface, &win, win.width, win.height);
-    if (!drawing) { win.alert(Gpu::UNAVAILABLE); return 1; }
-    if (!shellStarted) { win.alert("Cannot start the shell process."); return 1; }
-    std::atomic<bool> quit{ false };
-    int exitCode = 0;
-    std::thread render(renderLoop, std::ref(win), std::ref(tabs), std::ref(gpu), std::ref(session), std::ref(inputs), std::cref(opt), std::ref(font), std::cref(quit), std::ref(exitCode));
+    trace("window created");
+    started.set_value(created && shellStarted);
+    if (!created || !shellStarted) {
+        stop();
+        render.join();
+        gpuStart.join();
+        if (created) win.alert("Cannot start the shell process.");
+        return 1;
+    }
     win.runMessageLoop();
-    quit = true;
-    requestFrame();
+    stop();
     win.finish(render);
+    gpuStart.join();
+    renderer.reset();
+    handover.take();
     if (remember && win.savedPlacement(saved)) {
         saved.font = font.family;
         saved.points = font.points;
@@ -248,6 +351,7 @@ static int runWindow(const Options& opt) {
 
 
 static int run(const std::vector<std::string>& args) {
+    trace("main");
     bool windowSwitch = false, shellSwitch = false;
     Options opt;
     for (size_t i = 1; i < args.size(); ++i) {
