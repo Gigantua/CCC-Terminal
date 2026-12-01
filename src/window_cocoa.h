@@ -69,7 +69,7 @@ public:
 
     static std::vector<const char*> surfaceExtensions() { return { VK_EXT_METAL_SURFACE_EXTENSION_NAME }; }
 
-    static VkSurfaceKHR makeSurface(VkInstance instance, void* self) {
+    static VkSurfaceKHR makeSurface(VkInstance instance, void* self, const char*) {
         Window* w = static_cast<Window*>(self);
         VkMetalSurfaceCreateInfoEXT sc = { VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT };
         sc.pLayer = w->layer;
@@ -131,7 +131,6 @@ public:
 
     bool create(int clientW, int clientH, InputQueue& queue, const WindowSettings& saved) {
         inputs = &queue;
-        adoptLoginEnvironment();
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         delegate = [[CccDelegate alloc] init];
@@ -541,8 +540,11 @@ private:
         return found;
     }
 
-    static void adoptLoginEnvironment() {
-        os::kernel::importLoginEnvironment();
+public:
+    // Finder and the Dock start apps with launchd's bare PATH; a start from a terminal keeps the terminal's environment.
+    static void adoptLoginEnvironment(bool) {
+        const char* bare = getenv("PATH");
+        if (!bare || std::strcmp(bare, "/usr/bin:/bin:/usr/sbin:/sbin") == 0) os::importLoginEnvironment();
         char cwd[4096];
         const char* home = getenv("HOME");
         if (home && getcwd(cwd, sizeof cwd) && std::strcmp(cwd, "/") == 0 && chdir(home) != 0) {}
@@ -565,6 +567,7 @@ private:
         setenv("PATH", path.c_str(), 1);
     }
 
+private:
     void post(std::function<void()> f) {
         dispatch_async(dispatch_get_main_queue(), ^{ f(); });
     }

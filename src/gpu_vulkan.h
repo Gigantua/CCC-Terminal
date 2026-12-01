@@ -1,6 +1,8 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -17,13 +19,15 @@ public:
     static constexpr size_t ATLAS_BYTES = 32 << 20;
     enum Slot { CELLS, TEXELS, PICTURES, SLOTS };
 
-    using MakeSurface = VkSurfaceKHR (*)(VkInstance, void*);
+    // Makes the window's surface with the surface extension the instance was made with.
+    using MakeSurface = VkSurfaceKHR (*)(VkInstance, void*, const char* extension);
 
     Gpu() = default;
     Gpu& operator=(Gpu&&) = default;
     ~Gpu() { destroy(); }
 
-    // Everything that needs no window, so it can run while the window is still being made.
+    // Everything that needs no window, so it can run while the window is still being made. surfaceExtensions are
+    // alternatives in order of preference; the first one the drivers offer is used.
     bool start(const std::vector<const char*>& surfaceExtensions, const std::filesystem::path& pipelineCache) {
         instanceExtensions = surfaceExtensions;
         cacheFile = pipelineCache;
@@ -35,7 +39,7 @@ public:
         windowHandle = window;
         width = w;
         height = h;
-        surface = make(instance, window);
+        surface = make(instance, window, surfaceExtension);
         if (!surface) return false;
         VkBool32 present = VK_FALSE;
         vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &present);
@@ -47,6 +51,50 @@ public:
         }
         return createSwapchain();
     }
+
+#ifdef __linux__
+    static constexpr const char* UNAVAILABLE =
+        "Vulkan is not available.\n"
+        "If the graphics driver was just updated, restart the computer: the loaded kernel module does not match the new driver.\n"
+        "Without a working GPU driver, install Mesa's software renderer (vulkan-swrast, mesa-vulkan-drivers) "
+        "or put SwiftShader next to ccc (build_swiftshader.sh).";
+
+    // A software Vulkan driver: SwiftShader next to the executable, then Mesa's lavapipe. Empty when the user picks the
+    // drivers (VK_DRIVER_FILES, VK_ICD_FILENAMES) or none is installed.
+    static std::string softwareDriver() {
+        if (getenv("VK_DRIVER_FILES") || getenv("VK_ICD_FILENAMES")) return std::string();
+        std::error_code ec;
+        std::filesystem::path exe = os::kernel::executablePath();
+        std::vector<std::filesystem::path> candidates;
+        if (!exe.empty()) candidates.push_back(exe.parent_path() / "vk_swiftshader_icd.json");
+        for (const char* dir : { "/usr/share/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/etc/vulkan/icd.d" })
+            for (const char* name : { "lvp_icd.json", "lvp_icd.x86_64.json", "lvp_icd.aarch64.json" }) candidates.push_back(std::filesystem::path(dir) / name);
+        for (const std::filesystem::path& p : candidates)
+            if (std::filesystem::is_regular_file(p, ec)) return p.string();
+        return std::string();
+    }
+
+    // After start() or attach() failed, e.g. with a GPU driver whose libraries and kernel module differ: starts again on a
+    // software driver. VK_DRIVER_FILES is set only while the instance is made, so programs in tabs still get the real
+    // drivers. Changing the environment races with threads that read it: call this only while no other thread does
+    // (startup, after the GPU thread has finished). recover() later runs on the system drivers; a software device is
+    // not reset by a GPU driver, so it does not get there in practice.
+    bool startSoftware(const std::vector<const char*>& surfaceExtensions, const std::filesystem::path& pipelineCache) {
+        std::string icd = softwareDriver();
+        if (icd.empty()) return false;
+        destroy();
+        *this = Gpu();
+        setenv("VK_DRIVER_FILES", icd.c_str(), 1);
+        bool ok = start(surfaceExtensions, pipelineCache);
+        unsetenv("VK_DRIVER_FILES");
+        if (ok) fprintf(stderr, "ccc: the GPU's Vulkan driver failed, drawing with the software driver %s\n", icd.c_str());
+        return ok;
+    }
+#else
+    static constexpr const char* UNAVAILABLE = "Vulkan is not available.";
+
+    bool startSoftware(const std::vector<const char*>&, const std::filesystem::path&) { return false; }
+#endif
 
     // True after a driver reset (TDR), a removed GPU or a lost surface: every Vulkan object is dead.
     bool lost() const { return deviceLost; }
@@ -83,8 +131,17 @@ public:
         VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
         app.pApplicationName = "ccc";
         app.apiVersion = VK_API_VERSION_1_1;
-        std::vector<const char*> extensions = instanceExtensions;
-        extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        uint32_t n = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> offered(n);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, offered.data());
+        offered.resize(n);
+        surfaceExtension = instanceExtensions.empty() ? nullptr : instanceExtensions.front();
+        for (auto it = instanceExtensions.rbegin(); it != instanceExtensions.rend(); ++it)
+            for (const VkExtensionProperties& e : offered)
+                if (std::strcmp(e.extensionName, *it) == 0) surfaceExtension = *it;
+        std::vector<const char*> extensions = { VK_KHR_SURFACE_EXTENSION_NAME };
+        if (surfaceExtension) extensions.push_back(surfaceExtension);
         VkInstanceCreateInfo ic = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
         ic.pApplicationInfo = &app;
         ic.enabledExtensionCount = (uint32_t)extensions.size();
@@ -215,6 +272,7 @@ private:
     };
 
     std::vector<const char*> instanceExtensions;
+    const char* surfaceExtension = nullptr;
     std::filesystem::path cacheFile;
     MakeSurface makeSurface = nullptr;
     void* windowHandle = nullptr;
