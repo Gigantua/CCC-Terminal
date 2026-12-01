@@ -111,3 +111,5 @@ ccc is released under the MIT License (`LICENSE`). The bundled Cascadia Mono fon
 
 `CCC_TRACE=1` prints startup milestones on stderr (`CCC_TRACE=<file>` appends them to a file), in milliseconds since the window
 process was created: when the window exists, when the first frame is shown, and when the GPU takes over.
+
+`CCC_GPU=0` keeps the CPU renderer and does not start the GPU: for testing, and for a broken graphics driver.

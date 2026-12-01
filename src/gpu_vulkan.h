@@ -51,10 +51,12 @@ public:
             destroyDevice();
             if (!pickDevice() || !createDevice() || !createDeviceObjects()) return false;
         }
-        return createSwapchain();
+        // A minimized or 0x0 window has no extent yet: draw makes the swapchain once it has one.
+        return createSwapchain() || stale;
     }
 
     bool gpu() const override { return true; }
+    bool presented() const override { return shown; }
     const std::string& deviceName() const { return name; }
 
     bool lost() const override { return deviceLost; }
@@ -126,7 +128,10 @@ public:
     void beginFrame() override {
         if (deviceLost) return;
         Frame& f = frames[frame];
-        check(vkWaitForFences(device, 1, &f.fence, VK_TRUE, UINT64_MAX));
+        // A frame unfinished after seconds means a hung GPU that the system did not reset: build everything again.
+        VkResult done = vkWaitForFences(device, 1, &f.fence, VK_TRUE, HANG_NS);
+        if (done == VK_TIMEOUT) deviceLost = true;
+        else check(done);
     }
 
     void* upload(Slot slot, size_t bytes) override {
@@ -150,11 +155,12 @@ public:
         if (deviceLost) return;
         if (vsync != vsyncOn) { vsyncOn = vsync; stale = true; }
         if (stale && !createSwapchain()) return;
-        if (!width || !height) return;
+        if (!width || !height || !swapchain) return;
         Frame& f = frames[frame];
         uint32_t image = 0;
-        VkResult acquired = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &image);
-        if (acquired == VK_ERROR_OUT_OF_DATE_KHR) { stale = true; return; }
+        VkResult acquired = vkAcquireNextImageKHR(device, swapchain, HANG_NS, f.acquired, VK_NULL_HANDLE, &image);
+        // Some drivers never hand out an image again after the display slept: make a new swapchain.
+        if (acquired == VK_ERROR_OUT_OF_DATE_KHR || acquired == VK_TIMEOUT || acquired == VK_NOT_READY) { stale = true; return; }
         if (!check(acquired)) return;
         vkResetFences(device, 1, &f.fence);
         std::memcpy(f.constants.mapped, &k, sizeof k);
@@ -194,6 +200,7 @@ public:
         VkResult presented = vkQueuePresentKHR(queue, &pi);
         if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) stale = true;
         else check(presented);
+        shown |= presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR;
         frame = (frame + 1) % FRAMES;
     }
 
@@ -249,7 +256,8 @@ private:
     Frame frames[FRAMES];
     Buffer atlasBuffer;
     uint32_t frame = 0, width = 0, height = 0;
-    bool stale = false, vsyncOn = true, cacheValid = false;
+    bool stale = false, vsyncOn = true, cacheValid = false, shown = false;
+    static constexpr uint64_t HANG_NS = 3000000000ull;
 
     // Starts the frame's command buffer with the draw: one triangle that covers the target, the pixel shader does the rest.
     void recordDraw(Frame& f, VkFramebuffer framebuffer) {
@@ -550,7 +558,8 @@ private:
         extent = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : VkExtent2D{ width, height };
         extent.width = std::clamp(extent.width, caps.minImageExtent.width, caps.maxImageExtent.width);
         extent.height = std::clamp(extent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
-        if (!extent.width || !extent.height) return false;
+        // Minimized: try again on the next frame.
+        if (!extent.width || !extent.height) { stale = true; return false; }
         uint32_t n = 0;
         vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &n, nullptr);
         std::vector<VkPresentModeKHR> modes(n);

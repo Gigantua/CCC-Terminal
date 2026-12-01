@@ -268,7 +268,9 @@ private:
             run.bidiLevel = r.bidiLevel;
             DWRITE_RENDERING_MODE mode = DWRITE_RENDERING_MODE_DEFAULT;
             r.face->GetRecommendedRenderingMode(r.size * std::fabs(transform.m22), 1.0f, DWRITE_MEASURING_MODE_NATURAL, rendering.Get(), &mode);
-            if (mode == DWRITE_RENDERING_MODE_DEFAULT || mode == DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL) mode = DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
+            // Large sizes get OUTLINE, which glyph run analysis does not take: it would fall back to slow Direct2D.
+            if (mode == DWRITE_RENDERING_MODE_DEFAULT || mode == DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL || mode == DWRITE_RENDERING_MODE_OUTLINE)
+                mode = DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
             if (mode == DWRITE_RENDERING_MODE_CLEARTYPE_GDI_CLASSIC) mode = DWRITE_RENDERING_MODE_GDI_CLASSIC;
             if (mode == DWRITE_RENDERING_MODE_CLEARTYPE_GDI_NATURAL) mode = DWRITE_RENDERING_MODE_GDI_NATURAL;
             ComPtr<IDWriteGlyphRunAnalysis> analysis;

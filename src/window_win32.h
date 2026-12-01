@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 #include <functional>
+#include <future>
 #include "clipboard.h"
 #include "input.h"
 #include "menu.h"
@@ -38,7 +39,7 @@ public:
     std::atomic<int> width{ 0 }, height{ 0 };
     std::atomic<UINT> dpi{ 96 };
     std::atomic<int> scrollbarWidth{ 12 };
-    static constexpr UINT_PTR DRAG_TIMER = 1;
+    static constexpr UINT_PTR DRAG_TIMER = 1, ACTIVATE_TIMER = 2;
     static constexpr UINT WM_PROGRESS = WM_APP + 1;
     static constexpr UINT WM_DROP_HOVER = WM_APP + 2;
     static constexpr UINT WM_ACTIVATE_NOW = WM_APP + 3;
@@ -81,20 +82,27 @@ public:
         return create(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
     }
 
-    // A frame drawn offscreen (by the software renderer, until the GPU takes over): kept for WM_PAINT and put into the
-    // window at once. Any thread may call it, also before the window exists: then the first WM_PAINT shows it.
-    static void showPixels(void* self, const void* bgra, uint32_t w, uint32_t h) {
+    // A frame drawn offscreen (by the software renderer, until the GPU takes over): kept for WM_PAINT, and its changed
+    // rows [top, bottom) put into the window at once. Any thread may call it, also before the window exists: then the
+    // first WM_PAINT shows it.
+    static void showPixels(void* self, const void* bgra, uint32_t w, uint32_t h, uint32_t top, uint32_t bottom) {
         Window* win = static_cast<Window*>(self);
+        const uint32_t* from = static_cast<const uint32_t*>(bgra);
         {
             std::lock_guard<std::mutex> l(win->pixelsMutex);
-            win->pixels.assign(static_cast<const uint32_t*>(bgra), static_cast<const uint32_t*>(bgra) + (size_t)w * h);
-            win->pixelsW = w;
-            win->pixelsH = h;
+            if (w != win->pixelsW || h != win->pixelsH || win->pixels.size() != (size_t)w * h) {
+                win->pixels.assign(from, from + (size_t)w * h);
+                win->pixelsW = w;
+                win->pixelsH = h;
+                top = 0;
+                bottom = h;
+            }
+            else if (top < (bottom = (std::min)(bottom, h))) std::memcpy(win->pixels.data() + (size_t)top * w, from + (size_t)top * w, (size_t)(bottom - top) * w * 4);
         }
         HWND hwnd = win->hwnd;
         if (!hwnd) return;
         HDC dc = GetDC(hwnd);
-        win->blitPixels(dc);
+        win->blitPixels(dc, top, bottom);
         ReleaseDC(hwnd, dc);
         GdiFlush();
     }
@@ -107,9 +115,14 @@ public:
         pixelsW = pixelsH = 0;
     }
 
+    // The CPU draws again (the GPU was lost): the next frame refills the copy.
+    void resumePixels() {}
+
     // The window was shown without taking the focus, which takes Windows ~50 ms (input method and accessibility set-up)
-    // before the window gets its first paint. After the first frame is on screen it takes the focus.
+    // before the window gets its first paint. After the first frame is on screen it takes the focus, or after
+    // ACTIVATE_MS if no frame comes (a window too small to draw in, a stuck renderer).
     void activate() { PostMessageW(hwnd, WM_ACTIVATE_NOW, 0, 0); }
+    static constexpr UINT ACTIVATE_MS = 500;
 
     static void allowForeground(unsigned long pid) { AllowSetForegroundWindow((DWORD)pid); }
 
@@ -204,9 +217,24 @@ public:
 
     void alert(const std::string& text) { MessageBoxW(hwnd, ccc::W(text).c_str(), L"ccc", MB_ICONERROR); }
 
-    void finish(std::thread& render) {
-        pumpUntilSignaled(render.native_handle());
+    // Waits for the render thread, serving messages meanwhile: it may send some. False (and detached) if it has not
+    // ended within the limit.
+    bool finish(std::thread& render, std::future<void>&, std::chrono::milliseconds limit) {
+        HANDLE h = render.native_handle();
+        ULONGLONG end = GetTickCount64() + (ULONGLONG)limit.count();
+        for (;;) {
+            ULONGLONG now = GetTickCount64();
+            DWORD r = MsgWaitForMultipleObjects(1, &h, FALSE, now < end ? (DWORD)(end - now) : 0, QS_ALLINPUT);
+            if (r == WAIT_OBJECT_0) break;
+            if (r != WAIT_OBJECT_0 + 1) {
+                render.detach();
+                return false;
+            }
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        }
         render.join();
+        return true;
     }
 
     bool savedPlacement(WindowSettings& s) const {
@@ -271,6 +299,7 @@ public:
         width = client.right;
         height = client.bottom;
         DragAcceptFiles(hwnd, TRUE);
+        SetTimer(hwnd, ACTIVATE_TIMER, ACTIVATE_MS, nullptr);
         return true;
     }
 
@@ -322,20 +351,23 @@ private:
     std::vector<uint32_t> pixels;
     uint32_t pixelsW = 0, pixelsH = 0;
 
-    void blitPixels(HDC dc) {
+    void blitPixels(HDC dc, uint32_t top = 0, uint32_t bottom = UINT32_MAX) {
         std::lock_guard<std::mutex> l(pixelsMutex);
-        if (pixels.empty()) return;
+        bottom = (std::min)(bottom, pixelsH);
+        if (pixels.empty() || top >= bottom) return;
         BITMAPINFO bi = {};
         bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
         bi.bmiHeader.biWidth = (LONG)pixelsW;
-        bi.bmiHeader.biHeight = -(LONG)pixelsH;
         bi.bmiHeader.biPlanes = 1;
         bi.bmiHeader.biBitCount = 32;
         bi.bmiHeader.biCompression = BI_RGB;
-        SetDIBitsToDevice(dc, 0, 0, pixelsW, pixelsH, 0, 0, 0, pixelsH, pixels.data(), &bi, DIB_RGB_COLORS);
+        // Rows [top, bottom) as a top-down bitmap of their own.
+        bi.bmiHeader.biHeight = -(LONG)(bottom - top);
+        SetDIBitsToDevice(dc, 0, (int)top, pixelsW, bottom - top, 0, 0, 0, bottom - top, pixels.data() + (size_t)top * pixelsW, &bi, DIB_RGB_COLORS);
     }
     WINDOWPLACEMENT placement = { sizeof(placement) };
     std::atomic<bool> fullscreen{ false };
+    bool activated = false;
     wchar_t highSurrogate = 0;
 
     void post(InputEvent e) {
@@ -786,7 +818,11 @@ private:
             return 1;
         }
         case WM_ACTIVATE_NOW:
-            if (GetForegroundWindow() != hwnd && !SetForegroundWindow(hwnd)) SetActiveWindow(hwnd);
+            // Once only: a late timer must not take the focus back from a window the user went to.
+            KillTimer(hwnd, ACTIVATE_TIMER);
+            if (activated) return 0;
+            activated = true;
+            if (!IsIconic(hwnd) && GetForegroundWindow() != hwnd && !SetForegroundWindow(hwnd)) SetActiveWindow(hwnd);
             return 0;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
@@ -916,6 +952,7 @@ private:
             post({ InputEvent::Text, 0, 0, 0, false, false, droppedPaths(reinterpret_cast<HDROP>(wp)) });
             return 0;
         case WM_TIMER:
+            if (wp == ACTIVATE_TIMER) return handle(WM_ACTIVATE_NOW, 0, 0);
             if (wp == DRAG_TIMER) {
                 POINT p;
                 GetCursorPos(&p);

@@ -39,6 +39,7 @@
 #include "strip.h"
 #include "tab_socket.h"
 #include "ccc_icon.h"
+#include <future>
 #include <thread>
 
 extern char** environ;
@@ -102,27 +103,37 @@ public:
         return create(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
     }
 
-    // A frame drawn on the CPU, put into the window from the render thread (Xlib is initialized for threads). The CPU
-    // draws again on Expose, so the window keeps no copy.
-    static void showPixels(void* self, const void* bgra, uint32_t w, uint32_t h) {
+    // A frame drawn on the CPU, put into the window from the render thread (Xlib is initialized for threads). Only its
+    // changed rows [top, bottom) are sent; the window keeps a copy to repaint on Expose.
+    static void showPixels(void* self, const void* bgra, uint32_t w, uint32_t h, uint32_t top, uint32_t bottom) {
         Window* win = static_cast<Window*>(self);
+        const uint32_t* from = static_cast<const uint32_t*>(bgra);
         std::lock_guard<std::mutex> l(win->pixelsMutex);
         if (!win->display || !win->window || win->pixelsStopped) return;
-        int screen = DefaultScreen(win->display);
-        if (!win->pixelsGc) win->pixelsGc = XCreateGC(win->display, win->window, 0, nullptr);
-        XImage* image = XCreateImage(win->display, DefaultVisual(win->display, screen), (unsigned)DefaultDepth(win->display, screen), ZPixmap, 0,
-                                     static_cast<char*>(const_cast<void*>(bgra)), w, h, 32, (int)(w * 4));
-        if (!image) return;
-        XPutImage(win->display, win->window, win->pixelsGc, image, 0, 0, 0, 0, w, h);
-        image->data = nullptr;
-        XDestroyImage(image);
-        XFlush(win->display);
+        if (w != win->pixelsW || h != win->pixelsH || win->pixels.size() != (size_t)w * h) {
+            win->pixels.assign(from, from + (size_t)w * h);
+            win->pixelsW = w;
+            win->pixelsH = h;
+            top = 0;
+            bottom = h;
+        }
+        else if (top < (bottom = (std::min)(bottom, h))) std::memcpy(win->pixels.data() + (size_t)top * w, from + (size_t)top * w, (size_t)(bottom - top) * w * 4);
+        win->putPixels(top, bottom);
     }
 
     // The GPU presents from now on.
     void stopPixels() {
         std::lock_guard<std::mutex> l(pixelsMutex);
         pixelsStopped = true;
+        pixels.clear();
+        pixels.shrink_to_fit();
+        pixelsW = pixelsH = 0;
+    }
+
+    // The CPU draws again (the GPU was lost).
+    void resumePixels() {
+        std::lock_guard<std::mutex> l(pixelsMutex);
+        pixelsStopped = false;
     }
 
     // The window manager gives the focus to a new window itself.
@@ -163,7 +174,15 @@ public:
         if (posix_spawnp(&pid, "notify-send", nullptr, nullptr, argv, environ) == 0) waitpid(pid, nullptr, 0);
     }
 
-    void finish(std::thread& render) { render.join(); }
+    // False (and detached) if the render thread has not ended within the limit.
+    bool finish(std::thread& render, std::future<void>& done, std::chrono::milliseconds limit) {
+        if (done.wait_for(limit) != std::future_status::ready) {
+            render.detach();
+            return false;
+        }
+        render.join();
+        return true;
+    }
 
     bool savedPlacement(WindowSettings& s) const {
         s.rect = { 0, 0, width.load(), height.load() };
@@ -289,6 +308,27 @@ private:
     std::mutex pixelsMutex;
     GC pixelsGc = nullptr;
     bool pixelsStopped = false;
+    std::vector<uint32_t> pixels;
+    uint32_t pixelsW = 0, pixelsH = 0;
+
+    // Rows [top, bottom) of the kept frame, with pixelsMutex held. The frame is 32-bit BGRX, which only a 24- or 32-bit
+    // TrueColor visual with red in the high byte shows as it is; other displays get no CPU frame.
+    void putPixels(uint32_t top, uint32_t bottom) {
+        bottom = (std::min)(bottom, pixelsH);
+        if (pixels.empty() || top >= bottom) return;
+        int screen = DefaultScreen(display);
+        Visual* visual = DefaultVisual(display, screen);
+        int depth = DefaultDepth(display, screen);
+        if ((depth != 24 && depth != 32) || visual->red_mask != 0xFF0000 || visual->green_mask != 0xFF00 || visual->blue_mask != 0xFF) return;
+        if (!pixelsGc) pixelsGc = XCreateGC(display, window, 0, nullptr);
+        XImage* image = XCreateImage(display, visual, (unsigned)depth, ZPixmap, 0, reinterpret_cast<char*>(pixels.data() + (size_t)top * pixelsW),
+                                     pixelsW, bottom - top, 32, (int)(pixelsW * 4));
+        if (!image) return;
+        if (image->bits_per_pixel == 32) XPutImage(display, window, pixelsGc, image, 0, 0, 0, (int)top, pixelsW, bottom - top);
+        image->data = nullptr;
+        XDestroyImage(image);
+        XFlush(display);
+    }
     XIM im = nullptr;
     XIC ic = nullptr;
     Atoms atoms = {};
@@ -987,7 +1027,15 @@ private:
             height = e.xconfigure.height;
             requestFrame();
             break;
-        case Expose: requestFrame(); break;
+        case Expose: {
+            // The CPU's frame is repainted from the copy: the renderer draws only what changed.
+            if (e.xexpose.count == 0) {
+                std::lock_guard<std::mutex> l(pixelsMutex);
+                if (!pixelsStopped) putPixels(0, pixelsH);
+            }
+            requestFrame();
+            break;
+        }
         case PropertyNotify: if (e.xproperty.atom == atoms.netState) readState(); break;
         case SelectionRequest: answerSelection(e.xselectionrequest); break;
         case SelectionNotify: receiveSelection(e.xselection); break;

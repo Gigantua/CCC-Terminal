@@ -14,10 +14,13 @@
 // draws the first frame within milliseconds of the start, while the GPU's driver loads (150+ ms), and it keeps drawing
 // when there is no GPU. Each function mirrors the shader's function of the same name, so a GPU frame of the same state
 // looks the same and the handover does not show. Plain glyph cells, almost all of a terminal, take an integer path.
+// Only the rows whose cells changed are drawn and shown again: a blinking cursor costs one row, an unchanged frame nothing.
 class CpuRenderer : public Renderer {
 public:
-    // Shows a finished frame: top-down BGRA rows, width * 4 bytes apart.
-    using ShowPixels = void (*)(void* window, const void* bgra, uint32_t width, uint32_t height);
+    // Shows a frame: width x height top-down BGRA rows, width * 4 bytes apart, of which rows [top, bottom) changed.
+    using ShowPixels = void (*)(void* window, const void* bgra, uint32_t width, uint32_t height, uint32_t top, uint32_t bottom);
+    // Larger frames are not drawn: no screen is that big, and the buffer would not fit in memory.
+    static constexpr size_t MAX_PIXELS = (size_t)1 << 26;
 
     CpuRenderer(ShowPixels show, void* window) : showPixels(show), windowHandle(window) {
         // calloc maps zero pages lazily: the atlas costs only the glyphs drawn into it.
@@ -47,6 +50,7 @@ public:
     std::unordered_map<uint64_t, uint32_t>& resident(Slot slot) override { return stores[slot].resident; }
     uint32_t* atlas() const override { return atlasTexels; }
     bool gpu() const override { return false; }
+    void invalidate() override { full = true; }
 
     void resize(uint32_t w, uint32_t h) override {
         width = w;
@@ -54,18 +58,41 @@ public:
     }
 
     void draw(const GpuConstants& constants, bool, const std::string& shot = std::string()) override {
-        if (!width || !height || !atlasTexels) return;
+        if (!width || !height || !atlasTexels || (size_t)width * height > MAX_PIXELS) return;
+        if (!constants.cellW || !constants.cellH) return;
+        // Glyph numbers past the atlas (a font change that failed half way) read the empty tile 0 instead.
+        atlasTiles = (uint32_t)(ATLAS_BYTES / 4 / ((size_t)constants.cellW * constants.cellH));
+        if (!atlasTiles) return;
+        // The constants must describe the cells uploaded with them; anything else would read past the buffers.
+        size_t cellCount = stores[CELLS].data.size() / sizeof(GpuCell);
+        size_t termCells = (size_t)constants.cols * constants.rows;
+        if (termCells > cellCount || (size_t)constants.stripOffset + constants.stripCols > cellCount) return;
+        if ((size_t)constants.pictureCount * sizeof(GpuPicture) > stores[PICTURES].data.size()) return;
         k = constants;
         cellData = reinterpret_cast<const GpuCell*>(stores[CELLS].data.data());
         pictureTexels = reinterpret_cast<const uint32_t*>(stores[TEXELS].data.data());
+        texelCount = stores[TEXELS].data.size() / 4;
         pictureList = reinterpret_cast<const GpuPicture*>(stores[PICTURES].data.data());
-        pixels.resize((size_t)width * height);
-        shadeRows();
+        if (width != shownW || height != shownH) {
+            pixels.assign((size_t)width * height, 0);
+            full = true;
+        }
+        size_t dirtyRows = markDirtyRows(termCells, !shot.empty());
+        shadeRows(dirtyRows);
+        uint32_t top = 0, bottom = height;
+        while (top < height && !dirty[top]) ++top;
+        while (bottom > top && !dirty[bottom - 1]) --bottom;
+        // What the next frame is compared with.
+        previous.assign(cellData, cellData + (std::max)(termCells, (size_t)k.stripOffset + k.stripCols));
+        previousK = k;
+        shownW = width;
+        shownH = height;
+        full = false;
         if (!shot.empty()) {
             std::vector<uint8_t> bytes(reinterpret_cast<const uint8_t*>(pixels.data()), reinterpret_cast<const uint8_t*>(pixels.data() + pixels.size()));
             saveBmp(shot, width, height, bytes);
         }
-        showPixels(windowHandle, pixels.data(), width, height);
+        if (top < bottom) showPixels(windowHandle, pixels.data(), width, height, top, bottom);
     }
 
 private:
@@ -91,11 +118,17 @@ private:
     void* windowHandle;
     Store stores[SLOTS];
     uint32_t* atlasTexels = nullptr;
-    uint32_t width = 0, height = 0;
+    uint32_t width = 0, height = 0, shownW = 0, shownH = 0;
     std::vector<uint32_t> pixels;
-    GpuConstants k = {};
+    // Which pixel rows this frame draws, and the cells and constants the shown pixels were drawn from.
+    std::vector<uint8_t> dirty;
+    std::vector<GpuCell> previous;
+    GpuConstants k = {}, previousK = {};
+    bool full = true;
     const GpuCell* cellData = nullptr;
     const uint32_t* pictureTexels = nullptr;
+    size_t texelCount = 0;
+    uint32_t atlasTiles = 0;
     const GpuPicture* pictureList = nullptr;
 
     std::vector<std::thread> workers;
@@ -106,7 +139,8 @@ private:
     uint32_t running = 0;
     bool stopping = false;
 
-    static float saturate(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+    // NaN becomes 0, as on a GPU.
+    static float saturate(float v) { return v > 0 ? (v < 1 ? v : 1) : 0; }
     static F3 lerp(F3 a, F3 b, float t) { return a + (b - a) * t; }
     static F4 lerp4(F4 a, F4 b, float t) { return { a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t }; }
     static float length(float x, float y) { return std::sqrt(x * x + y * y); }
@@ -118,12 +152,40 @@ private:
         return unorm(c.z) | unorm(c.y) << 8 | unorm(c.x) << 16 | 0xFF000000u;
     }
 
-    // Rows go to every core when the window is large; each row is independent.
-    void shadeRows() {
-        size_t total = (size_t)width * height;
+    static bool sameCells(const GpuCell* a, const GpuCell* b, size_t n) { return std::memcmp(a, b, n * sizeof(GpuCell)) == 0; }
+
+    // Everything is drawn again after a resize, an atlas change, other constants (hover, scroll bar, layout) or with
+    // pictures; otherwise only the cell rows that differ from the shown frame, and blinking text when the blink turns.
+    size_t markDirtyRows(size_t termCells, bool all) {
+        dirty.assign(height, 0);
+        GpuConstants a = k, b = previousK;
+        a.blinkOn = b.blinkOn = 0;
+        size_t need = (std::max)(termCells, (size_t)k.stripOffset + k.stripCols);
+        if (all || full || k.pictureCount || previousK.pictureCount || std::memcmp(&a, &b, sizeof a) != 0 || previous.size() != need) {
+            std::fill(dirty.begin(), dirty.end(), 1);
+            return height;
+        }
+        auto mark = [&](size_t from, size_t to) {
+            for (size_t y = from; y < (std::min)(to, (size_t)height); ++y) dirty[y] = 1;
+        };
+        if (!sameCells(cellData + k.stripOffset, previous.data() + k.stripOffset, k.stripCols)) mark(0, k.topInset);
+        bool blinkTurned = k.blinkOn != previousK.blinkOn;
+        for (uint32_t cy = 0; cy < k.rows; ++cy) {
+            const GpuCell* row = cellData + (size_t)cy * k.cols;
+            bool changed = !sameCells(row, previous.data() + (size_t)cy * k.cols, k.cols);
+            for (uint32_t cx = 0; !changed && blinkTurned && cx < k.cols; ++cx) changed = (row[cx].glyph >> 24) & BLINK;
+            if (changed) mark(k.topInset + (size_t)cy * k.cellH, k.topInset + (size_t)(cy + 1) * k.cellH);
+        }
+        return (size_t)std::count(dirty.begin(), dirty.end(), 1);
+    }
+
+    // Rows go to every core when many change; each row is independent.
+    void shadeRows(size_t rows) {
+        size_t total = (size_t)width * rows;
         unsigned cores = (std::max)(1u, std::thread::hardware_concurrency());
         if (total < PARALLEL_PIXELS || cores == 1) {
-            for (uint32_t y = 0; y < height; ++y) shadeRow(y);
+            for (uint32_t y = 0; y < height; ++y)
+                if (dirty[y]) shadeRow(y);
             return;
         }
         if (workers.empty())
@@ -135,7 +197,8 @@ private:
             ++generation;
         }
         poolSignal.notify_all();
-        for (uint32_t y; (y = nextRow++) < height;) shadeRow(y);
+        for (uint32_t y; (y = nextRow++) < height;)
+            if (dirty[y]) shadeRow(y);
         std::unique_lock<std::mutex> l(poolMutex);
         poolDone.wait(l, [&] { return running == 0; });
     }
@@ -149,7 +212,8 @@ private:
                 if (stopping) return;
                 seen = generation;
             }
-            for (uint32_t y; (y = nextRow++) < height;) shadeRow(y);
+            for (uint32_t y; (y = nextRow++) < height;)
+                if (dirty[y]) shadeRow(y);
             std::lock_guard<std::mutex> l(poolMutex);
             if (--running == 0) poolDone.notify_all();
         }
@@ -195,7 +259,7 @@ private:
 
     // blendGlyphOver in integers: lerp(bg, fg, a) and premultiplied ink over bg, rounded as the UNORM conversion does.
     void blendSpan(const GpuCell& cell, uint32_t ty, uint32_t* out, uint32_t count) const {
-        const uint32_t* ink = atlasTexels + (size_t)(cell.glyph & 0xFFFFFF) * k.cellW * k.cellH + (size_t)ty * k.cellW;
+        const uint32_t* ink = atlasTexels + tileOf(cell) * k.cellW * k.cellH + (size_t)ty * k.cellW;
         uint32_t bgR = cell.bg & 255, bgG = (cell.bg >> 8) & 255, bgB = (cell.bg >> 16) & 255;
         uint32_t background = bgB | bgG << 8 | bgR << 16 | 0xFF000000u;
         if ((cell.glyph >> 24) & COLOR_GLYPH) {
@@ -217,8 +281,13 @@ private:
         }
     }
 
+    size_t tileOf(const GpuCell& cell) const {
+        uint32_t tile = cell.glyph & 0xFFFFFF;
+        return tile < atlasTiles ? tile : 0;
+    }
+
     F3 blendGlyphOver(const GpuCell& cell, uint32_t tx, uint32_t ty, F3 bg) const {
-        uint32_t t = atlasTexels[(size_t)(cell.glyph & 0xFFFFFF) * k.cellW * k.cellH + (size_t)ty * k.cellW + tx];
+        uint32_t t = atlasTexels[tileOf(cell) * k.cellW * k.cellH + (size_t)ty * k.cellW + tx];
         F4 ink = { (float)((t >> 16) & 255) / 255.0f, (float)((t >> 8) & 255) / 255.0f, (float)(t & 255) / 255.0f, (float)(t >> 24) / 255.0f };
         if (((cell.glyph >> 24) & COLOR_GLYPH)) return F3{ ink.x, ink.y, ink.z } + bg * (1 - ink.w);
         return lerp(bg, unpackColor(cell.fg), ink.w);
@@ -243,9 +312,17 @@ private:
         return lerp4(top, bottom, fy);
     }
 
+    // A picture whose source lies outside the uploaded texels is skipped rather than read out of bounds.
+    bool validPicture(const GpuPicture& pic) const {
+        if (pic.w <= 0 || pic.h <= 0 || !pic.srcW || !pic.srcH || (uint64_t)pic.srcX + pic.srcW > pic.width) return false;
+        if ((int64_t)pic.x0 + pic.w > INT32_MAX || (int64_t)pic.y0 + pic.h > INT32_MAX) return false;
+        return (size_t)pic.offset + ((size_t)pic.srcY + pic.srcH - 1) * pic.width + pic.srcX + pic.srcW <= texelCount;
+    }
+
     F3 overlayPictures(F3 color, int qx, int qy, bool below) const {
         for (uint32_t i = 0; i < k.pictureCount; ++i) {
             const GpuPicture& pic = pictureList[i];
+            if (!validPicture(pic)) continue;
             if ((pic.z < 0) != below || qx < pic.x0 || qy < pic.y0 || qx >= pic.x0 + pic.w || qy >= pic.y0 + pic.h) continue;
             F4 c = samplePicture(pic, qx, qy);
             color = lerp(color, F3{ c.x, c.y, c.z }, c.w);
@@ -265,7 +342,7 @@ private:
     }
 
     float underlineCoverage(uint32_t style, uint32_t tx, uint32_t ty, uint32_t x) const {
-        float top = (float)k.underlineTop, thick = (std::max)(1.0f, (float)k.underlineBottom - (float)k.underlineTop);
+        float top = (float)k.underlineTop, thick = std::clamp((float)k.underlineBottom - (float)k.underlineTop, 1.0f, (float)k.cellH);
         float y = (float)ty + 0.5f;
         bool band = y >= top && y < top + thick;
         float coverage = 0;
@@ -286,7 +363,7 @@ private:
     }
 
     F3 captionButton(uint32_t px, uint32_t py) const {
-        uint32_t which = (std::min)((px - k.buttonsX) / k.buttonW, 2u);
+        uint32_t which = (std::min)((px - k.buttonsX) / (std::max)(k.buttonW, 1u), 2u);
         F3 bar = unpackColor(k.stripColor);
         F3 ink = unpackColor(k.iconColor);
         F3 bg = bar;
