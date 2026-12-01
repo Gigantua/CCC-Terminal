@@ -280,9 +280,10 @@ public:
         GetStartupInfoW(&si);
         WORD show = (si.dwFlags & STARTF_USESHOWWINDOW) ? si.wShowWindow : (WORD)SW_SHOWNORMAL;
         bool minimized = show == SW_SHOWMINNOACTIVE || show == SW_SHOWMINIMIZED || show == SW_MINIMIZE || show == SW_FORCEMINIMIZE;
-        // A launcher that asked for no activation (or a minimized window) gets just that: the window never takes the
-        // focus, neither now nor after the first frame.
-        passive = minimized || show == SW_SHOWNOACTIVATE || show == SW_SHOWNA;
+        // Like any app, ccc is activated only by its first show, as the launcher asked. It shows without activation to
+        // skip the input method and accessibility set-up before the first paint, and takes the focus after the first
+        // frame only where that show would have taken it: an ordinary show, and the foreground unchanged since start.
+        passive = (si.dwFlags & STARTF_USESHOWWINDOW) && show != SW_SHOWNORMAL && show != SW_SHOW && show != SW_SHOWDEFAULT && show != SW_SHOWMAXIMIZED;
         if (restore && MonitorFromRect(restore, MONITOR_DEFAULTTONULL)) {
             WINDOWPLACEMENT wp = { sizeof(wp) };
             wp.rcNormalPosition = *restore;
@@ -291,7 +292,7 @@ public:
         }
         else {
             bool asked = (si.dwFlags & STARTF_USESHOWWINDOW) && show != SW_SHOWNORMAL && show != SW_SHOW;
-            ShowWindow(hwnd, minimized ? SW_SHOWMINNOACTIVE : asked && !passive ? SW_SHOWDEFAULT : SW_SHOWNOACTIVATE);
+            ShowWindow(hwnd, minimized ? SW_SHOWMINNOACTIVE : asked ? SW_SHOWDEFAULT : SW_SHOWNOACTIVATE);
         }
         dpi = winx::windowDpi(hwnd);
         RECT client;
@@ -369,6 +370,8 @@ private:
     WINDOWPLACEMENT placement = { sizeof(placement) };
     std::atomic<bool> fullscreen{ false };
     bool activated = false, passive = false;
+    // The foreground window when ccc started (the Window is made at the start of runWindow, before the window is).
+    HWND startForeground = GetForegroundWindow();
     wchar_t highSurrogate = 0;
 
     void post(InputEvent e) {
@@ -825,6 +828,8 @@ private:
             KillTimer(hwnd, ACTIVATE_TIMER);
             if (activated) return 0;
             activated = true;
+            // The user went to another window meanwhile: leave the focus there.
+            if (GetForegroundWindow() != startForeground) return 0;
             if (!IsIconic(hwnd) && GetForegroundWindow() != hwnd && !SetForegroundWindow(hwnd)) SetActiveWindow(hwnd);
             return 0;
         case WM_SETCURSOR:
