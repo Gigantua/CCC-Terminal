@@ -1,0 +1,73 @@
+name: build
+
+# Builds ccc for Windows, Linux and macOS after every merge into main.
+on:
+  push:
+    branches: [main, ci-builds]  # TEMP: ci-builds for testing
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          cache: true
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build
+        run: msbuild ccc.vcxproj /m /p:Configuration=Release /p:Platform=x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccc-windows-x64
+          path: |
+            bin/ccc.exe
+            LICENSE
+            fonts/OFL.txt
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ libvulkan-dev libx11-dev libfreetype-dev libfontconfig-dev glslang-tools xxd
+      - name: Build
+        run: sh build.sh
+      - name: Test
+        run: bin/ccc --headless shell/tests/linux/pty.txt
+      - name: Package
+        run: |
+          mkdir -p dist/ccc
+          cp bin/ccc LICENSE fonts/OFL.txt dist/ccc/
+          tar -C dist -czf ccc-linux-x64.tar.gz ccc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccc-linux-x64
+          path: ccc-linux-x64.tar.gz
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          cache: true
+      - name: Build
+        run: sh build_mac.sh
+      - name: Package
+        run: |
+          sh package_mac.sh "0.0.${{ github.run_number }}"
+          ditto -c -k --keepParent bin/ccc.app ccc-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccc-macos-universal
+          path: ccc-macos.zip
