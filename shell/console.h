@@ -259,6 +259,14 @@ public:
 
     void setScreenTail(std::string text) { auto lock = priorityLock(); screenTail = std::move(text); }
 
+    // Scrollbar while a program draws the screen: the log above it plus one screen, viewed at the end.
+    void liveThumb(Frame& f, int cols, int rows) {
+        auto lock = priorityLock();
+        uint64_t screen = (uint64_t)cols * rows;
+        f.thumbSize = std::clamp((double)screen / (double)(end - firstOffset() + screen), 0.02, 1.0);
+        f.thumbPos = 1;
+    }
+
     static constexpr uint64_t NOT_FOUND = UINT64_MAX;
 
     uint64_t find(const std::string& needle, uint64_t from, bool older) {
