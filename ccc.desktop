@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ccc
+GenericName=Terminal
+Comment=cmd.exe-compatible shell with a GPU-drawn terminal
+Exec=ccc
+TryExec=ccc
+Icon=ccc
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cmd;
+StartupWMClass=ccc

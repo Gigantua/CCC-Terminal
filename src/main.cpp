@@ -9,7 +9,7 @@
 #include "handoff.h"
 
 struct Options {
-    bool vsync = true, exitAfterRun = false, lineWrap = true, fontGiven = false, sizeGiven = false, tab = false, adopting = false;
+    bool vsync = true, exitAfterRun = false, lineWrap = true, fontGiven = false, sizeGiven = false, tab = false, adopting = false, detached = false;
     std::string run, font, shot;
     float points = 12;
     unsigned long adoptPid = 0;
@@ -178,6 +178,8 @@ static void renderLoop(Window& win, Tabs& tabs, Gpu& gpu, Session& session, Inpu
 }
 
 static int runWindow(const Options& opt) {
+    // Before any thread starts or any shell is spawned: it may change the environment.
+    if (!opt.adopting) Window::adoptLoginEnvironment(opt.detached);
     InputQueue inputs;
     WindowSettings saved;
     bool remember = !opt.exitAfterRun && opt.shot.empty();
@@ -196,6 +198,8 @@ static int runWindow(const Options& opt) {
         saved.hasRect = true;
         saved.maximized = false;
     }
+    // Declared before the GPU so it is destroyed after it: a software driver's swapchain still talks to the display on destruction.
+    Window win;
     // The GPU driver takes most of the startup time and needs no window: start it while the window and the shells come up.
     Gpu gpu;
     bool gpuStarted = false;
@@ -215,11 +219,13 @@ static int runWindow(const Options& opt) {
     }
     else shellStarted = tabs.open(tabArgs(opt, true));
     if (remember) session.begin();
-    Window win;
     bool created = win.create(clientW, clientH, inputs, saved);
     gpuStart.join();
     if (!created) return 1;
-    if (!gpuStarted || !gpu.attach(Window::makeSurface, &win, win.width, win.height)) { win.alert("Vulkan is not available."); return 1; }
+    bool drawing = gpuStarted && gpu.attach(Window::makeSurface, &win, win.width, win.height);
+    // The GPU thread has finished and the render thread has not started: the software driver may set the environment.
+    if (!drawing && gpu.startSoftware(Window::surfaceExtensions(), pipelineCache)) drawing = gpu.attach(Window::makeSurface, &win, win.width, win.height);
+    if (!drawing) { win.alert(Gpu::UNAVAILABLE); return 1; }
     if (!shellStarted) { win.alert("Cannot start the shell process."); return 1; }
     std::atomic<bool> quit{ false };
     int exitCode = 0;
@@ -278,7 +284,9 @@ static int run(const std::vector<std::string>& args) {
         t.run = opt.run;
         return TabProcess().run(t);
     }
-    if (!windowSwitch && (shellSwitch || os::stdRedirected())) return ccc::cliMain();
+    // A desktop launcher or systemd starts ccc with stdin on /dev/null and stdout on the journal: open the window.
+    opt.detached = os::detachedStart();
+    if (!windowSwitch && (shellSwitch || (os::stdRedirected() && !opt.detached))) return ccc::cliMain();
     os::ignoreConsoleInterrupts();
     return runWindow(opt);
 }

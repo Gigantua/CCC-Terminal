@@ -62,6 +62,8 @@ public:
 
     bool maximized() const { return IsZoomed(hwnd) != 0; }
 
+    static void adoptLoginEnvironment(bool) {}
+
     static bool loadVulkan() { return SUCCEEDED(__HrLoadAllImportsForDll("vulkan-1.dll")); }
 
     // Paces a swapchain that does not wait for the display itself (MAILBOX) to the desktop's refresh.
@@ -69,7 +71,7 @@ public:
 
     static std::vector<const char*> surfaceExtensions() { return { VK_KHR_WIN32_SURFACE_EXTENSION_NAME }; }
 
-    static VkSurfaceKHR makeSurface(VkInstance instance, void* self) {
+    static VkSurfaceKHR makeSurface(VkInstance instance, void* self, const char*) {
         VkWin32SurfaceCreateInfoKHR sc = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR };
         sc.hinstance = GetModuleHandleW(nullptr);
         sc.hwnd = static_cast<Window*>(self)->hwnd;

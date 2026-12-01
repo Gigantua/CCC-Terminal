@@ -30,6 +30,8 @@ ccc --font NAME --size N window font and size in points
 ```
 
 With `/c`, `/k`, `/?`, or redirected input/output, ccc runs as a text shell in the calling console instead of opening a window.
+On Linux and macOS, a start with no terminal at all and nothing to read (stdin on `/dev/null`, as from a desktop launcher or
+`systemd-run`, where stdout is the journal) opens the window.
 
 On Linux and macOS, a token that starts with `/` is a switch only when the builtin knows it. Otherwise it is a path, so `dir /s /tmp` and
 `cd /d /` work as expected. Programs and `.bat`/`.cmd` files are found on `PATH`.
@@ -37,7 +39,8 @@ On Linux and macOS, a token that starts with `/` is a switch only when the built
 On Linux and macOS, programs get two POSIX habits in their arguments: `'single quotes'` group words (`git commit -m 'fix bug'`), and a
 leading `~` or `~/` is the home folder (also for `cd ~`). Built-in commands and batch files keep cmd behavior. A program whose input
 or output is redirected or piped still gets the terminal, so `git log | less`, `vim 2>nul` and password prompts work. When started
-from Finder or the Dock, ccc takes its environment (PATH and the rest) from your login shell, as Terminal does.
+from Finder or the Dock, or on Linux from a desktop launcher, ccc takes its environment (PATH and the rest) from your login shell
+(`$SHELL -l -i`), as a terminal does, and starts in the home folder instead of `/`.
 
 Tab keys work like a web browser: Ctrl+T (new), Ctrl+W (close), Ctrl+Shift+T (reopen closed tab), Ctrl+Tab, Ctrl+1..9; Ctrl+Shift+F
 (search), Ctrl+wheel or Ctrl+= / Ctrl+- (font size), Alt+Enter (full screen). On macOS the Command key covers the same actions: Cmd+T/W,
@@ -58,7 +61,13 @@ MSBuild ccc.vcxproj /p:Configuration=Release /p:Platform=x64
 
 ```
 sh build.sh
+sh install.sh                                      # bin/ccc to ~/.local/bin, ccc.desktop and the icon to ~/.local/share
 ```
+
+If the GPU's Vulkan driver fails (for example after a driver update, until the reboot loads the matching kernel module), ccc
+draws with a software driver: SwiftShader next to the executable (`sh build_swiftshader.sh` builds `libvk_swiftshader.so` and
+`vk_swiftshader_icd.json` into `bin/`), else Mesa's lavapipe (`vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu).
+Setting `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` turns this off.
 
 **macOS.** Xcode command line tools and the LunarG Vulkan SDK (MoltenVK is linked statically, so the app needs no Vulkan loader). The
 output is a universal binary.
@@ -92,9 +101,10 @@ frame to a bitmap.
 | `src/` | window (`window_win32.h`, `window_x11.h`, `window_cocoa.h`), glyph rasterizers, Vulkan renderer, tabs, input, headless driver |
 | `shaders/` | HLSL cell shader, compiled to SPIR-V |
 | `fonts/` | Cascadia Mono |
-| `icons/` | app icon and the script that draws it |
+| `icons/` | app icon (`ccc.icns` for macOS, `ccc.png` for Linux) and the script that draws both |
 
 ## License
 
 ccc is released under the MIT License (`LICENSE`). The bundled Cascadia Mono font is licensed under the SIL Open Font License 1.1
-(`fonts/OFL.txt`).
+(`fonts/OFL.txt`). SwiftShader, which `build_swiftshader.sh` builds and nothing in the repository contains, is licensed under the
+Apache License 2.0: whoever ships `libvk_swiftshader.so` must ship its license (`bin/swiftshader-LICENSE.txt`) with it.

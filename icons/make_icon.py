@@ -46,3 +46,5 @@ d.rectangle((inset + 315, inset + 455, inset + 505, inset + 500), fill=(58, 150,
 for px in (16, 32, 128, 256, 512):
     img.resize((px, px), Image.LANCZOS).save(os.path.join(out_dir, f"icon_{px}x{px}.png"))
     img.resize((px * 2, px * 2), Image.LANCZOS).save(os.path.join(out_dir, f"icon_{px}x{px}@2x.png"))
+# The Linux window and menu icon (embedded by build.sh, installed by install.sh).
+img.resize((256, 256), Image.LANCZOS).save(os.path.join(here, "ccc.png"))

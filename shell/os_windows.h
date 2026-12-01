@@ -69,6 +69,9 @@ inline bool stdRedirected() {
     return false;
 }
 
+// A launcher start on Windows is a GUI start with no console handles: stdRedirected() is already false there.
+inline bool detachedStart() { return false; }
+
 inline void ignoreConsoleInterrupts() { SetConsoleCtrlHandler([](DWORD t) -> BOOL { return t == CTRL_C_EVENT || t == CTRL_BREAK_EVENT; }, TRUE); }
 
 inline uint32_t decodeByte(unsigned page, unsigned char b) {

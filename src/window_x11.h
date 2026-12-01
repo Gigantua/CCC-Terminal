@@ -9,6 +9,9 @@
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <vulkan/vulkan_xlib.h>
+#include <xcb/xcb.h>
+#include <vulkan/vulkan_xcb.h>
+#include <dlfcn.h>
 #undef Window
 #include <poll.h>
 #include <spawn.h>
@@ -30,10 +33,12 @@
 #include "folders.h"
 #include "keys.h"
 #include "pacing.h"
+#include "../shell/png.h"
 #include "../shell/pointer.h"
 #include "settings.h"
 #include "strip.h"
 #include "tab_socket.h"
+#include "ccc_icon.h"
 #include <thread>
 
 extern char** environ;
@@ -61,12 +66,35 @@ public:
 
     static bool loadVulkan() { return true; }
 
+    // A desktop launcher or systemd starts ccc with the session manager's environment, without what ~/.profile and
+    // ~/.bashrc add (~/.local/bin on PATH, ...): take it from the login shell, as a terminal started from a terminal has it.
+    static void adoptLoginEnvironment(bool detached) {
+        if (!detached) return;
+        os::importLoginEnvironment();
+        char cwd[4096];
+        const char* home = getenv("HOME");
+        if (home && getcwd(cwd, sizeof cwd) && std::strcmp(cwd, "/") == 0 && chdir(home) != 0) {}
+    }
+
     static void waitForCompositor() {}
 
-    static std::vector<const char*> surfaceExtensions() { return { VK_KHR_XLIB_SURFACE_EXTENSION_NAME }; }
+    // SwiftShader offers only the XCB surface.
+    static std::vector<const char*> surfaceExtensions() { return { VK_KHR_XLIB_SURFACE_EXTENSION_NAME, VK_KHR_XCB_SURFACE_EXTENSION_NAME }; }
 
-    static VkSurfaceKHR makeSurface(VkInstance instance, void* self) {
+    static VkSurfaceKHR makeSurface(VkInstance instance, void* self, const char* extension) {
         Window* w = static_cast<Window*>(self);
+        if (extension && std::strcmp(extension, VK_KHR_XCB_SURFACE_EXTENSION_NAME) == 0) {
+            // libX11-xcb is loaded only here, so ccc does not link a library it seldom needs.
+            void* lib = dlopen("libX11-xcb.so.1", RTLD_NOW | RTLD_LOCAL);
+            auto connection = lib ? reinterpret_cast<xcb_connection_t* (*)(Display*)>(dlsym(lib, "XGetXCBConnection")) : nullptr;
+            auto create = reinterpret_cast<PFN_vkCreateXcbSurfaceKHR>(vkGetInstanceProcAddr(instance, "vkCreateXcbSurfaceKHR"));
+            if (!connection || !create) return VK_NULL_HANDLE;
+            VkXcbSurfaceCreateInfoKHR sc = { VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR };
+            sc.connection = connection(w->display);
+            sc.window = (xcb_window_t)w->window;
+            VkSurfaceKHR s = VK_NULL_HANDLE;
+            return create(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
+        }
         VkXlibSurfaceCreateInfoKHR sc = { VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR };
         sc.dpy = w->display;
         sc.window = w->window;
@@ -99,7 +127,15 @@ public:
         return tabsocket::give(address, len, SOCK_SEQPACKET, h);
     }
 
-    void alert(const std::string& text) { fprintf(stderr, "ccc: %s\n", text.c_str()); }
+    // Started from a desktop launcher, stderr goes to the journal: show the message as a notification too.
+    void alert(const std::string& text) {
+        fprintf(stderr, "ccc: %s\n", text.c_str());
+        if (isatty(2)) return;
+        pid_t pid;
+        char* argv[] = { const_cast<char*>("notify-send"), const_cast<char*>("--app-name=ccc"), const_cast<char*>("--urgency=critical"), const_cast<char*>("ccc"),
+                         const_cast<char*>(text.c_str()), nullptr };
+        if (posix_spawnp(&pid, "notify-send", nullptr, nullptr, argv, environ) == 0) waitpid(pid, nullptr, 0);
+    }
 
     void finish(std::thread& render) { render.join(); }
 
@@ -137,8 +173,17 @@ public:
         XSetWMProtocols(display, window, &atoms.deleteWindow, 1);
         long dndVersion = 5;
         XChangeProperty(display, window, atoms.dndAware, XA_ATOM, 32, PropModeReplace, reinterpret_cast<unsigned char*>(&dndVersion), 1);
+        // WM_CLASS "ccc" is what ccc.desktop names in StartupWMClass, so the launcher and the task bar group the window with it.
         XClassHint cls = { const_cast<char*>("ccc"), const_cast<char*>("ccc") };
         XSetClassHint(display, window, &cls);
+        char host[256] = {};
+        if (gethostname(host, sizeof host - 1) == 0) {
+            XTextProperty machine = { reinterpret_cast<unsigned char*>(host), XA_STRING, 8, std::strlen(host) };
+            XSetWMClientMachine(display, window, &machine);
+            long pid = getpid();
+            XChangeProperty(display, window, atoms.netPid, XA_CARDINAL, 32, PropModeReplace, reinterpret_cast<unsigned char*>(&pid), 1);
+        }
+        applyIcon();
         long motif[5] = { 2, 0, 0, 0, 0 };
         XChangeProperty(display, window, atoms.motifHints, atoms.motifHints, 32, PropModeReplace, reinterpret_cast<unsigned char*>(motif), 5);
         im = XOpenIM(display, nullptr, nullptr, nullptr);
@@ -210,7 +255,7 @@ public:
 private:
     struct Atoms {
         Atom deleteWindow, motifHints, netName, utf8, netState, maxVert, maxHorz, fullscreenState, moveResize, clipboard, targets, transfer, hidden;
-        Atom dndAware, dndEnter, dndPosition, dndStatus, dndDrop, dndFinished, dndSelection, dndCopy, uriList, drop, tabSocketAtom;
+        Atom dndAware, dndEnter, dndPosition, dndStatus, dndDrop, dndFinished, dndSelection, dndCopy, uriList, drop, tabSocketAtom, netIcon, netPid;
     };
     Display* display = nullptr;
     XWindow window = 0;
@@ -238,7 +283,8 @@ private:
                  { atoms.transfer, "CCC_CLIPBOARD" }, { atoms.hidden, "_NET_WM_STATE_HIDDEN" }, { atoms.dndAware, "XdndAware" },
                  { atoms.dndEnter, "XdndEnter" }, { atoms.dndPosition, "XdndPosition" }, { atoms.dndStatus, "XdndStatus" }, { atoms.dndDrop, "XdndDrop" },
                  { atoms.dndFinished, "XdndFinished" }, { atoms.dndSelection, "XdndSelection" }, { atoms.dndCopy, "XdndActionCopy" },
-                 { atoms.uriList, "text/uri-list" }, { atoms.drop, "CCC_DROP" }, { atoms.tabSocketAtom, "CCC_TAB_SOCKET" } };
+                 { atoms.uriList, "text/uri-list" }, { atoms.drop, "CCC_DROP" }, { atoms.tabSocketAtom, "CCC_TAB_SOCKET" },
+                 { atoms.netIcon, "_NET_WM_ICON" }, { atoms.netPid, "_NET_WM_PID" } };
     }
 
     void post(std::function<void()> f) {
@@ -395,6 +441,36 @@ private:
         if (XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &type, &v) && v.addr) result = (unsigned)atof(v.addr);
         XrmDestroyDatabase(db);
         return result ? result : 96;
+    }
+
+    // _NET_WM_ICON from the embedded icons/ccc.png, at a few sizes: ARGB, one pixel per long, after width and height.
+    void applyIcon() {
+        png::Picture p;
+        if (!png::decode(std::string(reinterpret_cast<const char*>(ccc_icon), sizeof ccc_icon), p, 1 << 20)) return;
+        std::vector<unsigned long> data;
+        for (int size : { 256, 128, 64, 48, 32, 16 }) {
+            if (size > p.width || size > p.height) continue;
+            data.push_back((unsigned long)size);
+            data.push_back((unsigned long)size);
+            for (int y = 0; y < size; ++y)
+                for (int x = 0; x < size; ++x) {
+                    int x0 = x * p.width / size, x1 = (std::max)(x0 + 1, (x + 1) * p.width / size);
+                    int y0 = y * p.height / size, y1 = (std::max)(y0 + 1, (y + 1) * p.height / size);
+                    uint64_t r = 0, g = 0, b = 0, a = 0, n = 0;
+                    for (int sy = y0; sy < y1; ++sy)
+                        for (int sx = x0; sx < x1; ++sx) {
+                            uint32_t c = p.pixels[(size_t)sy * p.width + sx], ca = c >> 24;
+                            r += (c & 0xFF) * ca;
+                            g += (c >> 8 & 0xFF) * ca;
+                            b += (c >> 16 & 0xFF) * ca;
+                            a += ca;
+                            ++n;
+                        }
+                    unsigned long argb = a ? (unsigned long)(a / n) << 24 | (unsigned long)(r / a) << 16 | (unsigned long)(g / a) << 8 | (unsigned long)(b / a) : 0;
+                    data.push_back(argb);
+                }
+        }
+        if (!data.empty()) XChangeProperty(display, window, atoms.netIcon, XA_CARDINAL, 32, PropModeReplace, reinterpret_cast<unsigned char*>(data.data()), (int)data.size());
     }
 
     void applyTitle(const std::string& t) {
