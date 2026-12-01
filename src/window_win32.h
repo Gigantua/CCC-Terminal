@@ -119,7 +119,7 @@ public:
     void activate() { PostMessageW(hwnd, WM_ACTIVATE_NOW, 0, 0); }
     static constexpr UINT ACTIVATE_MS = 500;
 
-    static void allowForeground(unsigned long pid) { AllowSetForegroundWindow((DWORD)pid); }
+    static void allowForeground(unsigned long pid) { winx::allowSetForeground((DWORD)pid); }
 
     Menu menuView() const { return Menu(); }
 
@@ -172,8 +172,7 @@ public:
 
     void bell() {
         if (GetForegroundWindow() == hwnd) return;
-        FLASHWINFO f = { sizeof(f), hwnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0 };
-        FlashWindowEx(&f);
+        winx::flashUntilForeground(hwnd);
     }
 
     void progress(int state, int value) { PostMessageW(hwnd, WM_PROGRESS, (WPARAM)state, (LPARAM)value); }
@@ -298,7 +297,7 @@ public:
         GetWindowRect(hwnd, &outer);
         GetClientRect(hwnd, &inner);
         int frameW = (outer.right - outer.left) - inner.right, frameH = (outer.bottom - outer.top) - inner.bottom;
-        if (restore && MonitorFromRect(restore, MONITOR_DEFAULTTONULL)) {
+        if (restore && winx::onAMonitor(*restore)) {
             WINDOWPLACEMENT wp = { sizeof(wp) };
             wp.rcNormalPosition = *restore;
             bool maximize = (restoreMaximized || show == SW_SHOWMAXIMIZED) && !passive;
@@ -335,12 +334,12 @@ public:
     void toggleFullscreen() {
         DWORD style = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
         if (!fullscreen) {
-            MONITORINFO mi = { sizeof(mi) };
-            if (!GetWindowPlacement(hwnd, &placement) || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) return;
+            RECT monitor;
+            if (!GetWindowPlacement(hwnd, &placement) || !winx::monitorOf(hwnd, monitor)) return;
             fullscreen = true;
             SetWindowLongW(hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
-            SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
-                         mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            SetWindowPos(hwnd, HWND_TOP, monitor.left, monitor.top, monitor.right - monitor.left, monitor.bottom - monitor.top,
+                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         }
         else {
             fullscreen = false;
@@ -424,7 +423,7 @@ private:
 
     void trackLeave(DWORD flags) {
         TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE | flags, hwnd, 0 };
-        TrackMouseEvent(&t);
+        winx::trackMouse(&t);
     }
 
     LRESULT hitTest(int sx, int sy) {
@@ -550,7 +549,7 @@ private:
                 SIZE size = { o.width, o.height };
                 POINT origin = {};
                 BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-                UpdateLayeredWindow(outlineWindow, screen, &at, &size, memory, &origin, 0, &blend, ULW_ALPHA);
+                winx::updateLayeredWindow(outlineWindow, screen, &at, &size, memory, &origin, &blend);
                 SelectObject(memory, old);
                 DeleteObject(bitmap);
                 outlineReady = true;
@@ -637,7 +636,7 @@ private:
 
     void showProgress(int state, int value) {
         if (!taskbar) {
-            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            winx::comInit(COINIT_APARTMENTTHREADED);
             if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&taskbar))) || FAILED(taskbar->HrInit())) {
                 if (taskbar) taskbar->Release();
                 taskbar = nullptr;

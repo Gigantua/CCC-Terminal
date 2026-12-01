@@ -69,7 +69,7 @@ public:
     // Direct2D and WIC draw color glyphs (emoji) only, and start with the first one. Without DirectWrite (Windows XP)
     // GDI draws every glyph.
     bool init() {
-        if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
+        if (FAILED(winx::comInit(COINIT_MULTITHREADED))) return false;
         // dwrite.dll and d2d1.dll are looked up at run time: Windows XP has neither.
         auto createFactory = winx::proc<HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**)>(L"dwrite.dll", "DWriteCreateFactory");
         if (createFactory && SUCCEEDED(createFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf())))) {

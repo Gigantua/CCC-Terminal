@@ -70,9 +70,8 @@ inline bool detachedStart() { return false; }
 // before 11 24H2, where the manifest's detached console policy is unknown). A console shared with others, such as
 // the cmd.exe ccc was typed into, stays. Tabs run in processes of their own, with consoles of their own.
 inline void releaseOwnConsole() {
-    DWORD ids[2];
-    if (GetConsoleProcessList(ids, 2) != 1) return;
-    if (HWND w = GetConsoleWindow()) ShowWindow(w, SW_HIDE);
+    if (winx::consoleProcessCount() != 1) return;
+    if (HWND w = winx::consoleWindow()) ShowWindow(w, SW_HIDE);
     FreeConsole();
 }
 
@@ -303,7 +302,7 @@ inline bool mapFile(const std::string& path, Mapped& m) {
     HANDLE h = CreateFileW(wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz;
-    GetFileSizeEx(h, &sz);
+    sz.LowPart = GetFileSize(h, (DWORD*)&sz.HighPart);
     m = Mapped();
     if (sz.QuadPart == 0) { CloseHandle(h); return true; }
     HANDLE map = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -326,7 +325,7 @@ inline bool removeDirectory(const std::string& path) { return RemoveDirectoryW(w
 inline bool removeFile(const std::string& path) { return DeleteFileW(wide(path).c_str()) != 0; }
 inline bool renameFile(const std::string& from, const std::string& to) { return MoveFileW(wide(from).c_str(), wide(to).c_str()) != 0; }
 inline bool moveFile(const std::string& from, const std::string& to) {
-    return MoveFileExW(wide(from).c_str(), wide(to).c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) != 0;
+    return winx::moveFileEx(wide(from).c_str(), wide(to).c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) != 0;
 }
 inline bool copyFile(const std::string& from, const std::string& to, uint32_t flags) {
     return CopyFileExW(wide(from).c_str(), wide(to).c_str(), nullptr, nullptr, nullptr, flags) != 0;
@@ -421,13 +420,17 @@ inline bool volumeInfo(const std::string& path, Volume& v) {
 }
 
 inline std::string fileOwner(const std::string& path) {
+    // Windows 9x has no file owners (and no GetNamedSecurityInfoW).
+    static const auto getInfo = winx::proc9x<decltype(&GetNamedSecurityInfoW)>(L"advapi32.dll", "GetNamedSecurityInfoW");
+    static const auto lookup = winx::proc9x<decltype(&LookupAccountSidW)>(L"advapi32.dll", "LookupAccountSidW");
     PSID sid = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
-    if (GetNamedSecurityInfoW(wide(path).c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &sid, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS) return "...";
+    if (!getInfo || !lookup) return "...";
+    if (getInfo(wide(path).c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &sid, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS) return "...";
     wchar_t name[256], domain[256];
     DWORD n = 256, d = 256;
     SID_NAME_USE use;
-    std::string r = LookupAccountSidW(nullptr, sid, name, &n, domain, &d, &use) ? narrow(domain) + "\\" + narrow(name) : "...";
+    std::string r = lookup(nullptr, sid, name, &n, domain, &d, &use) ? narrow(domain) + "\\" + narrow(name) : "...";
     LocalFree(sd);
     return r;
 }
@@ -586,7 +589,7 @@ inline std::string banner() { return versionLine() + "\r\n(c) Microsoft Corporat
 
 inline unsigned highestNumaNode() { return winx::highestNumaNode(); }
 
-inline std::string commandLine() { return narrow(GetCommandLineW()); }
+inline std::string commandLine() { return narrow(winx::commandLine()); }
 
 inline HANDLE inheritable(HANDLE h) {
     HANDLE d = nullptr;
@@ -658,7 +661,7 @@ inline bool waitProcessFor(Process& p, unsigned ms) { return WaitForSingleObject
 
 inline void killProcess(const Process& p) { TerminateProcess(p.handle, 1); }
 
-inline unsigned long processId(const Process& p) { return GetProcessId(p.handle); }
+inline unsigned long processId(const Process& p) { return winx::processId(p.handle); }
 
 inline bool readSharedMemory(const std::string& name, size_t offset, size_t size, std::string& out) {
     HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, wide(name).c_str());
@@ -717,7 +720,7 @@ inline bool launch(const Launch& l, int& exitCode) {
     BOOL ok = CreateProcessW(wide(l.exe).c_str(), &cmdline[0], nullptr, nullptr, FALSE, flags, block.empty() ? nullptr : block.data(),
                              l.dir.empty() ? nullptr : wd.c_str(), &si.StartupInfo, &pi);
     if (!ok) return false;
-    if (l.affinity) { SetProcessAffinityMask(pi.hProcess, (DWORD_PTR)l.affinity); ResumeThread(pi.hThread); }
+    if (l.affinity) { winx::setProcessAffinity(pi.hProcess, (DWORD_PTR)l.affinity); ResumeThread(pi.hThread); }
     CloseHandle(pi.hThread);
     DWORD code = 0;
     if (l.wait) { WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); }

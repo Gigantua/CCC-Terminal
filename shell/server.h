@@ -147,7 +147,8 @@ public:
             }
             sized = true;
         }
-        if (sized && pseudoWindow) NotifyWinEvent(EVENT_CONSOLE_LAYOUT, pseudoWindow, 0, 0);
+        static const auto notifyWinEvent = winx::proc9x<decltype(&NotifyWinEvent)>(L"user32.dll", "NotifyWinEvent"); // not on Windows 95
+        if (sized && pseudoWindow && notifyWinEvent) notifyWinEvent(EVENT_CONSOLE_LAYOUT, pseudoWindow, 0, 0);
         notify();
     }
 
