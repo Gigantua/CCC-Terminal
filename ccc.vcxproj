@@ -106,6 +106,7 @@
     <ClInclude Include="shell\cli.h" />
     <ClInclude Include="shell\clipboard_transfer.h" />
     <ClInclude Include="shell\condrv.h" />
+    <ClInclude Include="shell\compat.h" />
     <ClInclude Include="shell\console.h" />
     <ClInclude Include="shell\cursors.h" />
     <ClInclude Include="shell\dirindex.h" />
@@ -134,12 +135,15 @@
     <ClInclude Include="shell\unicode.h" />
     <ClInclude Include="shell\util.h" />
     <ClInclude Include="shell\vt.h" />
+    <ClInclude Include="shell\win_compat.h" />
     <ClInclude Include="src\boxdraw.h" />
     <ClInclude Include="src\channel.h" />
     <ClInclude Include="src\clipboard.h" />
     <ClInclude Include="src\folders.h" />
     <ClInclude Include="src\glyphs.h" />
+    <ClInclude Include="src\dwrite_compat.h" />
     <ClInclude Include="src\glyphs_directwrite.h" />
+    <ClInclude Include="src\glyphs_gdi.h" />
     <ClInclude Include="src\gpu_data.h" />
     <ClInclude Include="src\gpu_vulkan.h" />
     <ClInclude Include="src\handoff.h" />
