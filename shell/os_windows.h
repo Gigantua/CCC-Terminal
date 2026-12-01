@@ -66,6 +66,16 @@ inline bool stdRedirected() {
 // A launcher start on Windows is a GUI start with no console handles: stdRedirected() is already false there.
 inline bool detachedStart() { return false; }
 
+// Window mode: close the console Windows made for ccc alone (a start from Explorer, a shortcut or Run on Windows
+// before 11 24H2, where the manifest's detached console policy is unknown). A console shared with others, such as
+// the cmd.exe ccc was typed into, stays. Tabs run in processes of their own, with consoles of their own.
+inline void releaseOwnConsole() {
+    DWORD ids[2];
+    if (GetConsoleProcessList(ids, 2) != 1) return;
+    if (HWND w = GetConsoleWindow()) ShowWindow(w, SW_HIDE);
+    FreeConsole();
+}
+
 inline void ignoreConsoleInterrupts() { SetConsoleCtrlHandler([](DWORD t) -> BOOL { return t == CTRL_C_EVENT || t == CTRL_BREAK_EVENT; }, TRUE); }
 
 inline uint32_t decodeByte(unsigned page, unsigned char b) {

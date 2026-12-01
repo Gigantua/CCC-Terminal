@@ -465,6 +465,7 @@ static int run(const std::vector<std::string>& args) {
     // A desktop launcher or systemd starts ccc with stdin on /dev/null and stdout on the journal: open the window.
     opt.detached = os::detachedStart();
     if (!windowSwitch && (shellSwitch || (os::stdRedirected() && !opt.detached))) return ccc::cliMain();
+    os::releaseOwnConsole();
     os::ignoreConsoleInterrupts();
     return runWindow(opt);
 }

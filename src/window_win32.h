@@ -270,10 +270,13 @@ public:
         RegisterClassExW(&wc);
         DWORD style = WS_OVERLAPPEDWINDOW;
         RECT r = { 0, 0, clientW, clientH };
-        winx::adjustWindowRect(&r, style, 0, winx::systemDpi());
+        // Without the compositor the whole window is client area (see WM_NCCALCSIZE): no frame to add.
+        if (winx::dwmComposited()) winx::adjustWindowRect(&r, style, 0, winx::systemDpi());
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"ccc", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
                                nullptr, nullptr, instance, this);
         if (!hwnd) return false;
+        // XP's Luna theme would cut the top corners round with a window region and paint its blue frame.
+        if (!winx::dwmComposited()) winx::unthemeWindow(hwnd);
         BOOL dark = TRUE;
         winx::dwmSetAttribute(hwnd, winx::DWM_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         // No zoom-and-fade on opening: the first frame is ready at once, and the animation would show it small and faint
@@ -430,6 +433,13 @@ private:
         Strip s = strip();
         int border = resizeBorder();
         if (!maximized() && p.y < border) return p.x < border ? HTTOPLEFT : p.x >= width - border ? HTTOPRIGHT : HTTOP;
+        // Without the compositor there is no frame outside the client area: the other three edges resize from inside.
+        if (!maximized() && !winx::dwmComposited()) {
+            bool left = p.x < border, right = p.x >= width - border, bottom = p.y >= height - border;
+            if (bottom) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+        }
         if (p.y >= s.height) return HTCLIENT;
         int b = s.button(p.x);
         if (b >= 0) return b == 0 ? HTMINBUTTON : b == 1 ? HTMAXBUTTON : HTCLOSE;
@@ -747,6 +757,13 @@ private:
         int inset = strip().height;
         switch (msg) {
         case WM_NCCALCSIZE:
+            if (wp && !fullscreen && !winx::dwmComposited()) {
+                // No compositor (XP, Vista/7 without Aero): Windows would paint its frame inside the window, so the
+                // whole window is client area. Maximized, the window reaches past the screen by the frame width.
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+                if (maximized()) InflateRect(&params->rgrc[0], -resizeBorder(), -resizeBorder());
+                return 0;
+            }
             if (wp && !fullscreen) {
                 auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
                 LONG top = params->rgrc[0].top;
@@ -754,6 +771,29 @@ private:
                 params->rgrc[0].top = top + (maximized() ? resizeBorder() : 0);
                 return r;
             }
+            break;
+        // Without the compositor, Windows paints the caption and frame itself on activation, frame repaints and title
+        // or icon changes, over ccc's own tab strip. ccc draws all of it, so none of that painting may happen.
+        case WM_NCPAINT:
+            if (!winx::dwmComposited()) return 0;
+            break;
+        case WM_NCACTIVATE:
+            if (!winx::dwmComposited()) return TRUE;
+            break;
+        case WM_SETTEXT:
+        case WM_SETICON:
+            if (!winx::dwmComposited()) {
+                // DefWindowProc stores the text or icon and paints the caption at once, unless the window is hidden.
+                LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+                SetWindowLongW(hwnd, GWL_STYLE, style & ~WS_VISIBLE);
+                LRESULT r = DefWindowProcW(hwnd, msg, wp, lp);
+                SetWindowLongW(hwnd, GWL_STYLE, style);
+                return r;
+            }
+            break;
+        case 0x031E: // WM_DWMCOMPOSITIONCHANGED (Vista SDK and later only)
+            // Aero turned on or off (Vista, 7): the client area changes with it.
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
             break;
         case WM_NCHITTEST: {
             if (fullscreen) break;

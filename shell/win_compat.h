@@ -288,4 +288,18 @@ inline void dwmFlush() {
     if (fn) fn();
 }
 
+// True when the desktop compositor draws window frames: always on Windows 8 and later; on Vista and 7 only with
+// Aero; never on XP. Without it, Windows paints the caption and borders itself, inside the window.
+inline bool dwmComposited() {
+    static const auto fn = proc<HRESULT(WINAPI*)(BOOL*)>(L"dwmapi.dll", "DwmIsCompositionEnabled");
+    BOOL on = FALSE;
+    return fn && SUCCEEDED(fn(&on)) && on;
+}
+
+// Turn off visual styles for one window (uxtheme.dll is XP and later), so no themed frame or rounded window region.
+inline void unthemeWindow(HWND hwnd) {
+    static const auto fn = proc<HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR)>(L"uxtheme.dll", "SetWindowTheme");
+    if (fn) fn(hwnd, L"", L"");
+}
+
 }
