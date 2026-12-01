@@ -198,6 +198,8 @@ struct Spawn {
     Handle in = NO_HANDLE, out = NO_HANDLE, err = NO_HANDLE;
     const EnvList* env = nullptr;
     bool hidden = false;
+    // Windows: no console at all (a tab hosts its own console server), which saves starting a conhost.
+    bool noConsole = false;
 };
 
 class PipeReader {
@@ -601,7 +603,7 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     std::wstring wcmd = wide(s.cmdline), wexe = wide(s.exe), wdir = wide(s.dir);
     std::vector<wchar_t> block;
     if (s.env) block = environmentBlock(*s.env);
-    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | (s.hidden ? CREATE_NO_WINDOW : 0);
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | (s.noConsole ? DETACHED_PROCESS : s.hidden ? CREATE_NO_WINDOW : 0);
     BOOL ok = CreateProcessW(wexe.c_str(), &wcmd[0], nullptr, nullptr, TRUE, flags, block.empty() ? nullptr : block.data(),
                              s.dir.empty() ? nullptr : wdir.c_str(), &si.StartupInfo, &pi);
     error = (int)GetLastError();

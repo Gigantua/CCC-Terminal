@@ -3,7 +3,7 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
 #undef Picture
-#include <vulkan/vulkan.h>
+#include "vulkan_api.h"
 #include <vulkan/vulkan_metal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -63,19 +63,62 @@ public:
         if (window) [window close];
     }
 
-    static bool loadVulkan() { return true; }
-
     static void waitForCompositor() {}
 
     static std::vector<const char*> surfaceExtensions() { return { VK_EXT_METAL_SURFACE_EXTENSION_NAME }; }
 
-    static VkSurfaceKHR makeSurface(VkInstance instance, void* self, const char*) {
+    static VkSurfaceKHR makeSurface(VkInstance instance, PFN_vkGetInstanceProcAddr getProc, void* self, const char*) {
         Window* w = static_cast<Window*>(self);
+        auto create = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(getProc(instance, "vkCreateMetalSurfaceEXT"));
+        if (!create) return VK_NULL_HANDLE;
         VkMetalSurfaceCreateInfoEXT sc = { VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT };
         sc.pLayer = w->layer;
         VkSurfaceKHR s = VK_NULL_HANDLE;
-        return vkCreateMetalSurfaceEXT(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
+        return create(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
     }
+
+    // A frame drawn on the CPU: shown in a plain layer over the Metal layer until the GPU presents.
+    static void showPixels(void* self, const void* bgra, uint32_t w, uint32_t h) {
+        Window* win = static_cast<Window*>(self);
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CFDataRef data = CFDataCreate(nullptr, static_cast<const UInt8*>(bgra), (CFIndex)w * h * 4);
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+        CGImageRef image = CGImageCreate(w, h, 8, 32, (size_t)w * 4, space, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little, provider, nullptr, false,
+                                         kCGRenderingIntentDefault);
+        CGDataProviderRelease(provider);
+        CFRelease(data);
+        CGColorSpaceRelease(space);
+        if (!image) return;
+        win->post([win, image] {
+            if (!win->pixelsStopped) {
+                if (!win->pixelsLayer) {
+                    win->pixelsLayer = [[CALayer layer] retain];
+                    win->pixelsLayer.contentsGravity = kCAGravityTopLeft;
+                    win->pixelsLayer.anchorPoint = CGPointZero;
+                    win->pixelsLayer.actions = @{ @"contents" : [NSNull null], @"bounds" : [NSNull null], @"position" : [NSNull null] };
+                    [win->layer addSublayer:win->pixelsLayer];
+                }
+                win->pixelsLayer.contentsScale = win->layer.contentsScale;
+                win->pixelsLayer.frame = win->layer.bounds;
+                win->pixelsLayer.contents = (id)image;
+            }
+            CGImageRelease(image);
+        });
+    }
+
+    // The GPU presents from now on.
+    void stopPixels() {
+        post([this] {
+            pixelsStopped = true;
+            if (!pixelsLayer) return;
+            [pixelsLayer removeFromSuperlayer];
+            [pixelsLayer release];
+            pixelsLayer = nil;
+        });
+    }
+
+    // macOS activates the window as it opens.
+    void activate() {}
 
     Strip strip() const {
         Strip s = Strip::make(width, dpi, cellW, cellH, tabCount, fullscreen ? 8 : TRAFFIC_LIGHTS, false);
@@ -424,6 +467,8 @@ private:
     NSWindow* window = nil;
     CccView* view = nil;
     CAMetalLayer* layer = nil;
+    CALayer* pixelsLayer = nil;
+    bool pixelsStopped = false;
     CccDelegate* delegate = nil;
     InputQueue* inputs = nullptr;
     bool zoomed = false, fullscreen = false, hoverCtrl = false, dragging = false, swallowRelease = false;

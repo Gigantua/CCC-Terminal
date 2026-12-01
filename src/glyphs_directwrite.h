@@ -1,6 +1,6 @@
 #pragma once
 #include <d2d1.h>
-#include <dwrite.h>
+#include <dwrite_2.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <array>
@@ -18,6 +18,54 @@
 
 using Microsoft::WRL::ComPtr;
 
+// Collects the glyph runs a text layout draws (after font fallback and shaping), so they can be rasterized without
+// Direct2D: its render target takes ~30 ms to create, longer than everything else before the first frame.
+class GlyphRuns : public IDWriteTextRenderer {
+public:
+    struct Run {
+        ComPtr<IDWriteFontFace> face;
+        float size = 0, x = 0, y = 0;
+        BOOL sideways = FALSE;
+        UINT32 bidiLevel = 0;
+        std::vector<UINT16> indices;
+        std::vector<FLOAT> advances;
+        std::vector<DWRITE_GLYPH_OFFSET> offsets;
+    };
+    std::vector<Run> runs;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (id == __uuidof(IUnknown) || id == __uuidof(IDWritePixelSnapping) || id == __uuidof(IDWriteTextRenderer)) {
+            *out = this;
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    // Lives on the stack for one Draw call.
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* disabled) override { *disabled = FALSE; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* m) override { *m = { 1, 0, 0, 1, 0, 0 }; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* p) override { *p = 1; return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE, const DWRITE_GLYPH_RUN* g, const DWRITE_GLYPH_RUN_DESCRIPTION*, IUnknown*) override {
+        Run r;
+        r.face = g->fontFace;
+        r.size = g->fontEmSize;
+        r.x = x;
+        r.y = y;
+        r.sideways = g->isSideways;
+        r.bidiLevel = g->bidiLevel;
+        r.indices.assign(g->glyphIndices, g->glyphIndices + g->glyphCount);
+        if (g->glyphAdvances) r.advances.assign(g->glyphAdvances, g->glyphAdvances + g->glyphCount);
+        if (g->glyphOffsets) r.offsets.assign(g->glyphOffsets, g->glyphOffsets + g->glyphCount);
+        runs.push_back(std::move(r));
+        return S_OK;
+    }
+};
+
 struct FontMetrics {
     int cellW = 8, cellH = 16;
     int baseline = 12;
@@ -30,11 +78,12 @@ public:
     static constexpr uint32_t COLOR_GLYPH = 8;
     static constexpr int STYLES = 4, MAX_CELLS = 8;
 
+    // Direct2D and WIC draw color glyphs (emoji) only, and start with the first one.
     bool init() {
         if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf()))) return false;
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf())))) return false;
-        return SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
+        dwrite.As(&dwrite2);
+        return SUCCEEDED(dwrite->CreateRenderingParams(&rendering));
     }
 
     bool setFont(const std::string& name, float pixelSize) {
@@ -52,12 +101,6 @@ public:
         bitmap.Reset();
         target.Reset();
         brush.Reset();
-        if (FAILED(wic->CreateBitmap(MAX_CELLS * m.cellW, m.cellH, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap))) return false;
-        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
-        if (FAILED(d2d->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target))) return false;
-        target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        target->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
         fontFamily = ccc::U(family);
         return true;
     }
@@ -70,6 +113,12 @@ public:
         atlas = atlasTexels;
         capacity = tileCapacity;
         reset();
+    }
+
+    // Another Gpu took over: copy the tiles in use to its atlas, so glyph numbers stay valid.
+    void moveAtlas(uint32_t* to) {
+        if (atlas && to) std::memcpy(to, atlas, (size_t)nextTile * tileTexels() * 4);
+        atlas = to;
     }
 
     void reset() {
@@ -112,6 +161,8 @@ public:
 private:
     ComPtr<ID2D1Factory> d2d;
     ComPtr<IDWriteFactory> dwrite;
+    ComPtr<IDWriteFactory2> dwrite2;
+    ComPtr<IDWriteRenderingParams> rendering;
     ComPtr<IWICImagingFactory> wic;
     ComPtr<IDWriteTextFormat> formats[STYLES];
     ComPtr<IWICBitmap> bitmap;
@@ -181,6 +232,78 @@ private:
         return tile;
     }
 
+    // The bitmap and render target color glyphs are drawn into, made with the first one.
+    bool colorTarget() {
+        if (target) return true;
+        if (!d2d && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf()))) return false;
+        if (!wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return false;
+        if (FAILED(wic->CreateBitmap(MAX_CELLS * m.cellW, m.cellH, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap))) return false;
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+        if (FAILED(d2d->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target))) return false;
+        target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        target->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+        return true;
+    }
+
+    // Monochrome text without Direct2D: DirectWrite's grayscale coverage of each glyph run, as white premultiplied ink.
+    // transform maps layout coordinates to the tiles, which lie side by side from x = 0.
+    bool rasterizeRuns(IDWriteTextLayout* layout, const DWRITE_MATRIX& transform, uint32_t tile, int width) {
+        if (!dwrite2) return false;
+        GlyphRuns collected;
+        if (FAILED(layout->Draw(nullptr, &collected, 0, 0))) return false;
+        int w = width * m.cellW, h = m.cellH;
+        std::vector<uint8_t> coverage((size_t)w * h);
+        std::vector<uint8_t> texture;
+        FLOAT gamma = 1, contrast = 0, clearType = 0;
+        for (GlyphRuns::Run& r : collected.runs) {
+            DWRITE_GLYPH_RUN run = {};
+            run.fontFace = r.face.Get();
+            run.fontEmSize = r.size;
+            run.glyphCount = (UINT32)r.indices.size();
+            run.glyphIndices = r.indices.data();
+            run.glyphAdvances = r.advances.empty() ? nullptr : r.advances.data();
+            run.glyphOffsets = r.offsets.empty() ? nullptr : r.offsets.data();
+            run.isSideways = r.sideways;
+            run.bidiLevel = r.bidiLevel;
+            DWRITE_RENDERING_MODE mode = DWRITE_RENDERING_MODE_DEFAULT;
+            r.face->GetRecommendedRenderingMode(r.size * std::fabs(transform.m22), 1.0f, DWRITE_MEASURING_MODE_NATURAL, rendering.Get(), &mode);
+            if (mode == DWRITE_RENDERING_MODE_DEFAULT || mode == DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL) mode = DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
+            if (mode == DWRITE_RENDERING_MODE_CLEARTYPE_GDI_CLASSIC) mode = DWRITE_RENDERING_MODE_GDI_CLASSIC;
+            if (mode == DWRITE_RENDERING_MODE_CLEARTYPE_GDI_NATURAL) mode = DWRITE_RENDERING_MODE_GDI_NATURAL;
+            ComPtr<IDWriteGlyphRunAnalysis> analysis;
+            if (FAILED(dwrite2->CreateGlyphRunAnalysis(&run, &transform, mode, DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_DEFAULT,
+                                                       DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, r.x, r.y, &analysis)))
+                return false;
+            analysis->GetAlphaBlendParams(rendering.Get(), &gamma, &contrast, &clearType);
+            RECT b;
+            if (FAILED(analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1, &b))) return false;
+            if (b.right <= b.left || b.bottom <= b.top) continue;
+            int bw = b.right - b.left, bh = b.bottom - b.top;
+            texture.assign((size_t)bw * bh, 0);
+            if (FAILED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &b, texture.data(), (UINT32)texture.size()))) return false;
+            for (int y = (std::max)(0, (int)b.top); y < (std::min)(h, (int)b.bottom); ++y)
+                for (int x = (std::max)(0, (int)b.left); x < (std::min)(w, (int)b.right); ++x) {
+                    uint8_t a = texture[(size_t)(y - b.top) * bw + (x - b.left)];
+                    uint8_t& c = coverage[(size_t)y * w + x];
+                    c = (uint8_t)(std::min)(255, c + a - c * a / 255);
+                }
+        }
+        // Direct2D's grayscale text raises the contrast of the coverage by the rendering parameters' amount.
+        uint8_t curve[256];
+        for (int a = 0; a < 256; ++a) {
+            float f = a / 255.0f;
+            float v = contrast > 0 ? f * (contrast + 1) / (f * contrast + 1) : f;
+            curve[a] = (uint8_t)std::lround((std::min)(1.0f, v) * 255.0f);
+        }
+        for (int t = 0; t < width; ++t) {
+            uint32_t* dst = atlas + (size_t)(tile + t) * tileTexels();
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < m.cellW; ++x) dst[y * m.cellW + x] = curve[coverage[(size_t)y * w + t * m.cellW + x]] * 0x01010101u;
+        }
+        return true;
+    }
+
     uint32_t rasterize(const std::u32string& text, int style, int width) {
         if (nextTile + width > capacity) { overflowed = true; return 0; }
         uint32_t tile = nextTile;
@@ -202,6 +325,10 @@ private:
             ox = alignedOffset(z.h, width * m.cellW - room * k);
             oy = alignedOffset(z.v, (z.s - k) * m.cellH) - z.row * m.cellH;
         }
+        // Direct2D's transform below: scale by fit around the baseline, then by k, then move by (ox, oy).
+        DWRITE_MATRIX transform = { fit * k, 0, 0, fit * k, ox, k * (1 - fit) * m.baseline + oy };
+        if (!emoji && rasterizeRuns(layout.Get(), transform, tile, width)) return tile;
+        if (!colorTarget()) return tile;
         bool colored = false;
         for (int first = 0; first < width; first += MAX_CELLS) {
             target->BeginDraw();

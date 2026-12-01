@@ -60,6 +60,12 @@ public:
         reset();
     }
 
+    // Another Gpu took over: copy the tiles in use to its atlas, so glyph numbers stay valid.
+    void moveAtlas(uint32_t* to) {
+        if (atlas && to) std::memcpy(to, atlas, (size_t)nextTile * tileTexels() * 4);
+        atlas = to;
+    }
+
     void reset() {
         ascii.fill(0);
         singles.clear();

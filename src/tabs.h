@@ -46,6 +46,7 @@ public:
         s.in = childIn;
         s.out = childOut;
         s.hidden = true;
+        s.noConsole = true;
         int error = 0;
         bool ok = os::spawn(s, process, error);
         os::close(childIn);

@@ -44,9 +44,9 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <DelayLoadDLLs>vulkan-1.dll;dwrite.dll;d2d1.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+      <DelayLoadDLLs>dwrite.dll;d2d1.dll;shell32.dll;ole32.dll;mpr.dll;dwmapi.dll;user32.dll;gdi32.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <AdditionalLibraryDirectories>$(VULKAN_SDK)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>vulkan-1.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">

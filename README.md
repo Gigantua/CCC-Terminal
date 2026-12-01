@@ -4,7 +4,8 @@ ccc is a cmd.exe-compatible command shell with its own GPU-drawn terminal window
 
 - **Shell.** Batch semantics follow cmd.exe byte for byte: variables and delayed expansion, `if`/`for`/`goto`/`call`, redirection, the
   builtins, and (on Windows) cmd's own messages in the system language. A test suite compares ccc's output with cmd.exe's.
-- **Terminal.** A Vulkan renderer (MoltenVK on macOS) with tabs, scrollback, selection, search, links, and xterm-compatible VT emulation:
+- **Terminal.** A Vulkan renderer (MoltenVK on macOS), with the same pixel shader compiled for the CPU: the CPU draws the first
+  frame ~30 ms after the start, while the GPU's driver loads (150+ ms), then hands over to the GPU, or keeps drawing without one. Tabs, scrollback, selection, search, links, and xterm-compatible VT emulation:
   truecolor, Kitty keyboard protocol, Kitty graphics, OSC 8/52/133, mouse reporting and synchronized output.
 - **Console host.** On Windows, ccc is the console server for the programs it starts (python, vim, ssh, wsl, cmd.exe). No conhost or
   ConPTY is involved. On Linux and macOS, programs run on a pseudo-terminal.
@@ -64,10 +65,8 @@ sh build.sh
 sh install.sh                                      # bin/ccc to ~/.local/bin, ccc.desktop and the icon to ~/.local/share
 ```
 
-If the GPU's Vulkan driver fails (for example after a driver update, until the reboot loads the matching kernel module), ccc
-draws with a software driver: SwiftShader next to the executable (`sh build_swiftshader.sh` builds `libvk_swiftshader.so` and
-`vk_swiftshader_icd.json` into `bin/`), else Mesa's lavapipe (`vulkan-swrast` on Arch, `mesa-vulkan-drivers` on Debian/Ubuntu).
-Setting `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` turns this off.
+If the GPU's Vulkan driver fails (for example after a driver update, until the reboot loads the matching kernel module), or
+there is none, ccc keeps drawing on the CPU. The Vulkan loader is opened at run time, so `libvulkan` is not a link dependency.
 
 **macOS.** Xcode command line tools and the LunarG Vulkan SDK (MoltenVK is linked statically, so the app needs no Vulkan loader). The
 output is a universal binary.
@@ -98,7 +97,7 @@ frame to a bitmap.
 | Path | Contents |
 |---|---|
 | `shell/` | the interpreter, VT emulator, scrollback, console server (Windows) and pty host (Linux, macOS), platform layer (`os_*.h`), SIMD helpers (`simd.h`: SSE2/AVX2 and NEON) |
-| `src/` | window (`window_win32.h`, `window_x11.h`, `window_cocoa.h`), glyph rasterizers, Vulkan renderer, tabs, input, headless driver |
+| `src/` | window (`window_win32.h`, `window_x11.h`, `window_cocoa.h`), glyph rasterizers, Vulkan and CPU renderers (`gpu_vulkan.h`, `cpu_renderer.h`), tabs, input, headless driver |
 | `shaders/` | HLSL cell shader, compiled to SPIR-V |
 | `fonts/` | Cascadia Mono |
 | `icons/` | app icon (`ccc.icns` for macOS, `ccc.png` for Linux) and the script that draws both |
@@ -106,5 +105,9 @@ frame to a bitmap.
 ## License
 
 ccc is released under the MIT License (`LICENSE`). The bundled Cascadia Mono font is licensed under the SIL Open Font License 1.1
-(`fonts/OFL.txt`). SwiftShader, which `build_swiftshader.sh` builds and nothing in the repository contains, is licensed under the
-Apache License 2.0: whoever ships `libvk_swiftshader.so` must ship its license (`bin/swiftshader-LICENSE.txt`) with it.
+(`fonts/OFL.txt`).
+
+## Startup timing
+
+`CCC_TRACE=1` prints startup milestones on stderr (`CCC_TRACE=<file>` appends them to a file), in milliseconds since the window
+process was created: when the window exists, when the first frame is shown, and when the GPU takes over.

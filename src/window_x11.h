@@ -1,5 +1,5 @@
 #pragma once
-#include <vulkan/vulkan.h>
+#include "vulkan_api.h"
 #define Window XWindow
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -58,13 +58,12 @@ public:
 
     ~Window() {
         if (!display) return;
+        if (pixelsGc) XFreeGC(display, pixelsGc);
         if (outlineWindow) XDestroyWindow(display, outlineWindow);
         if (window) XDestroyWindow(display, window);
         XCloseDisplay(display);
         close(wake);
     }
-
-    static bool loadVulkan() { return true; }
 
     // A desktop launcher or systemd starts ccc with the session manager's environment, without what ~/.profile and
     // ~/.bashrc add (~/.local/bin on PATH, ...): take it from the login shell, as a terminal started from a terminal has it.
@@ -81,26 +80,53 @@ public:
     // SwiftShader offers only the XCB surface.
     static std::vector<const char*> surfaceExtensions() { return { VK_KHR_XLIB_SURFACE_EXTENSION_NAME, VK_KHR_XCB_SURFACE_EXTENSION_NAME }; }
 
-    static VkSurfaceKHR makeSurface(VkInstance instance, void* self, const char* extension) {
+    static VkSurfaceKHR makeSurface(VkInstance instance, PFN_vkGetInstanceProcAddr getProc, void* self, const char* extension) {
         Window* w = static_cast<Window*>(self);
+        VkSurfaceKHR s = VK_NULL_HANDLE;
         if (extension && std::strcmp(extension, VK_KHR_XCB_SURFACE_EXTENSION_NAME) == 0) {
             // libX11-xcb is loaded only here, so ccc does not link a library it seldom needs.
             void* lib = dlopen("libX11-xcb.so.1", RTLD_NOW | RTLD_LOCAL);
             auto connection = lib ? reinterpret_cast<xcb_connection_t* (*)(Display*)>(dlsym(lib, "XGetXCBConnection")) : nullptr;
-            auto create = reinterpret_cast<PFN_vkCreateXcbSurfaceKHR>(vkGetInstanceProcAddr(instance, "vkCreateXcbSurfaceKHR"));
+            auto create = reinterpret_cast<PFN_vkCreateXcbSurfaceKHR>(getProc(instance, "vkCreateXcbSurfaceKHR"));
             if (!connection || !create) return VK_NULL_HANDLE;
             VkXcbSurfaceCreateInfoKHR sc = { VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR };
             sc.connection = connection(w->display);
             sc.window = (xcb_window_t)w->window;
-            VkSurfaceKHR s = VK_NULL_HANDLE;
             return create(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
         }
+        auto create = reinterpret_cast<PFN_vkCreateXlibSurfaceKHR>(getProc(instance, "vkCreateXlibSurfaceKHR"));
+        if (!create) return VK_NULL_HANDLE;
         VkXlibSurfaceCreateInfoKHR sc = { VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR };
         sc.dpy = w->display;
         sc.window = w->window;
-        VkSurfaceKHR s = VK_NULL_HANDLE;
-        return vkCreateXlibSurfaceKHR(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
+        return create(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
     }
+
+    // A frame drawn on the CPU, put into the window from the render thread (Xlib is initialized for threads). The CPU
+    // draws again on Expose, so the window keeps no copy.
+    static void showPixels(void* self, const void* bgra, uint32_t w, uint32_t h) {
+        Window* win = static_cast<Window*>(self);
+        std::lock_guard<std::mutex> l(win->pixelsMutex);
+        if (!win->display || !win->window || win->pixelsStopped) return;
+        int screen = DefaultScreen(win->display);
+        if (!win->pixelsGc) win->pixelsGc = XCreateGC(win->display, win->window, 0, nullptr);
+        XImage* image = XCreateImage(win->display, DefaultVisual(win->display, screen), (unsigned)DefaultDepth(win->display, screen), ZPixmap, 0,
+                                     static_cast<char*>(const_cast<void*>(bgra)), w, h, 32, (int)(w * 4));
+        if (!image) return;
+        XPutImage(win->display, win->window, win->pixelsGc, image, 0, 0, 0, 0, w, h);
+        image->data = nullptr;
+        XDestroyImage(image);
+        XFlush(win->display);
+    }
+
+    // The GPU presents from now on.
+    void stopPixels() {
+        std::lock_guard<std::mutex> l(pixelsMutex);
+        pixelsStopped = true;
+    }
+
+    // The window manager gives the focus to a new window itself.
+    void activate() {}
 
     Strip strip() const {
         if (fullscreen) return Strip();
@@ -163,7 +189,8 @@ public:
         dpi = readDpi();
         int screen = DefaultScreen(display);
         XSetWindowAttributes a = {};
-        a.background_pixel = BlackPixel(display, screen);
+        // The terminal's default background until the first frame, as on Windows.
+        a.background_pixel = DefaultDepth(display, screen) >= 24 ? 0x0C0C0C : BlackPixel(display, screen);
         a.event_mask = KeyPressMask | KeyReleaseMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | EnterWindowMask | LeaveWindowMask |
                        FocusChangeMask | StructureNotifyMask | ExposureMask | PropertyChangeMask;
         window = XCreateWindow(display, RootWindow(display, screen), saved.rect.left, saved.rect.top, (unsigned)clientW, (unsigned)clientH, 0, CopyFromParent, InputOutput,
@@ -259,6 +286,9 @@ private:
     };
     Display* display = nullptr;
     XWindow window = 0;
+    std::mutex pixelsMutex;
+    GC pixelsGc = nullptr;
+    bool pixelsStopped = false;
     XIM im = nullptr;
     XIC ic = nullptr;
     Atoms atoms = {};

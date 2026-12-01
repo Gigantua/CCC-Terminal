@@ -290,6 +290,8 @@ struct Spawn {
     Handle in = NO_HANDLE, out = NO_HANDLE, err = NO_HANDLE;
     const EnvList* env = nullptr;
     bool hidden = false;
+    // Windows: no console at all (a tab hosts its own console server), which saves starting a conhost.
+    bool noConsole = false;
 };
 
 class PipeReader {

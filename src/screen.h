@@ -3,7 +3,7 @@
 #include "../shell/console.h"
 #include "../shell/palette.h"
 #include "glyphs.h"
-#include "gpu_vulkan.h"
+#include "renderer.h"
 
 namespace screen {
 
@@ -63,7 +63,7 @@ inline void pictureSize(const Picture& q, const FontMetrics& m, int& w, int& h) 
     h = q.rows ? q.rows * m.cellH : q.cols && q.srcW ? q.cols * m.cellW * q.srcH / q.srcW : q.srcH;
 }
 
-inline uint32_t uploadPictures(const Console::Frame& f, const FontMetrics& m, Gpu& gpu) {
+inline uint32_t uploadPictures(const Console::Frame& f, const FontMetrics& m, Renderer& gpu) {
     std::vector<const Bitmap*> shown;
     size_t needed = 0;
     for (const Picture& q : f.pictures)
@@ -83,11 +83,11 @@ inline uint32_t uploadPictures(const Console::Frame& f, const FontMetrics& m, Gp
         return top;
     };
     std::vector<uint32_t> offsets;
-    size_t top = layout(gpu.resident(Gpu::TEXELS), offsets);
-    if (top > 2 * needed) { gpu.resident(Gpu::TEXELS).clear(); top = layout(gpu.resident(Gpu::TEXELS), offsets); }
-    uint32_t* out = static_cast<uint32_t*>(gpu.upload(Gpu::TEXELS, top * 4));
+    size_t top = layout(gpu.resident(Renderer::TEXELS), offsets);
+    if (top > 2 * needed) { gpu.resident(Renderer::TEXELS).clear(); top = layout(gpu.resident(Renderer::TEXELS), offsets); }
+    uint32_t* out = static_cast<uint32_t*>(gpu.upload(Renderer::TEXELS, top * 4));
     if (!out) return 0;
-    std::unordered_map<uint64_t, uint32_t>& resident = gpu.resident(Gpu::TEXELS);
+    std::unordered_map<uint64_t, uint32_t>& resident = gpu.resident(Renderer::TEXELS);
     if (resident.empty()) layout(resident, offsets);
     std::unordered_map<uint64_t, uint32_t> kept;
     for (size_t k = 0; k < shown.size(); ++k) {
@@ -105,7 +105,7 @@ inline uint32_t uploadPictures(const Console::Frame& f, const FontMetrics& m, Gp
         list.push_back({ q.col * m.cellW + q.offX, q.row * m.cellH + q.offY, w, h, offset, (uint32_t)q.bitmap->width,
                          (uint32_t)q.srcX, (uint32_t)q.srcY, (uint32_t)q.srcW, (uint32_t)q.srcH, q.z, 0 });
     }
-    void* to = list.empty() ? nullptr : gpu.upload(Gpu::PICTURES, list.size() * sizeof(GpuPicture));
+    void* to = list.empty() ? nullptr : gpu.upload(Renderer::PICTURES, list.size() * sizeof(GpuPicture));
     if (!to) return 0;
     std::memcpy(to, list.data(), list.size() * sizeof(GpuPicture));
     return (uint32_t)list.size();

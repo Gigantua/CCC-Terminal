@@ -8,4 +8,4 @@ glslangValidator -D -V -S frag -e main --sbb 1 --vn cells_ps_spv -o "$gen/cells_
 [ "$gen/cascadia_mono.h" -nt fonts/CascadiaMono.ttf ] || xxd -i -n cascadia_mono fonts/CascadiaMono.ttf > "$gen/cascadia_mono.h"
 [ "$gen/ccc_icon.h" -nt icons/ccc.png ] || xxd -i -n ccc_icon icons/ccc.png > "$gen/ccc_icon.h"
 ${CXX:-g++} -std=c++20 -O2 -pthread -static-libstdc++ -static-libgcc -I"$gen" $(pkg-config --cflags freetype2 fontconfig) -o bin/ccc src/main.cpp \
-    -lX11 -lvulkan $(pkg-config --libs freetype2 fontconfig) "$@"
+    -lX11 -ldl $(pkg-config --libs freetype2 fontconfig) "$@"
