@@ -218,23 +218,6 @@ inline LONG regGetValue(HKEY root, const wchar_t* sub, const wchar_t* name, DWOR
     return r;
 }
 
-// RegDeleteTreeW (Windows Vista), or the same done key by key.
-inline LONG regDeleteTree(HKEY root, const wchar_t* sub) {
-    static const auto fn = proc<LONG(WINAPI*)(HKEY, LPCWSTR)>(L"advapi32.dll", "RegDeleteTreeW");
-    if (fn) return fn(root, sub);
-    HKEY key;
-    LONG r = RegOpenKeyExW(root, sub, 0, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | DELETE, &key);
-    if (r != ERROR_SUCCESS) return r;
-    wchar_t child[256];
-    for (;;) {
-        DWORD n = 256;
-        if (RegEnumKeyExW(key, 0, child, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
-        if (regDeleteTree(key, child) != ERROR_SUCCESS) break;
-    }
-    RegCloseKey(key);
-    return RegDeleteKeyW(root, sub);
-}
-
 // --- user32 and dwmapi: DPI and window frame helpers, plain or no-ops on older Windows ---
 
 // Per-monitor DPI awareness (Windows 10), else system DPI awareness (Windows Vista), else nothing (XP).

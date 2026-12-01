@@ -67,8 +67,9 @@ private:
         VulkanLibrary l;
         l.path = file;
 #ifdef _WIN32
-        // CCC_FORCE_XP_PATHS: no Vulkan, as on Windows XP.
-        HMODULE h = winx::forceXp() ? nullptr : LoadLibraryExW(std::filesystem::path(file).wstring().c_str(), nullptr, 0);
+        // From System32 only: a vulkan-1.dll in the current folder or on PATH would otherwise be loaded, on a PC
+        // without a Vulkan runtime too. CCC_FORCE_XP_PATHS: no Vulkan, as on Windows XP.
+        HMODULE h = winx::forceXp() ? nullptr : winx::systemLibrary(std::filesystem::path(file).wstring().c_str());
         auto sym = [&](const char* name) { return h ? reinterpret_cast<void*>(GetProcAddress(h, name)) : nullptr; };
 #else
         void* h = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);

@@ -176,6 +176,11 @@ public:
     }
 
     void alert(const std::string& text) {
+        // AppKit only on the main thread: the render thread waits until the alert is closed.
+        if (![NSThread isMainThread]) {
+            dispatch_sync(dispatch_get_main_queue(), ^{ alert(text); });
+            return;
+        }
         NSAlert* a = [[NSAlert alloc] init];
         a.messageText = @"ccc";
         a.informativeText = ns(text);

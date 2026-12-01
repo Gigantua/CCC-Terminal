@@ -496,9 +496,20 @@ inline std::string classValue(const std::string& key) {
     return narrow(buf);
 }
 
+// Sets the default value of a key under HKLM\Software\Classes, or with no value removes it: only that value, and the key
+// itself once nothing else is in it. Other values and subkeys (OpenWithProgids, shell verbs) stay.
 inline bool setClassValue(const std::string& key, const std::string* value) {
+    if (key.empty()) return false;
     std::wstring k = wide("Software\\Classes\\" + key);
-    if (!value) return winx::regDeleteTree(HKEY_LOCAL_MACHINE, k.c_str()) == ERROR_SUCCESS;
+    if (!value) {
+        HKEY h;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, k.c_str(), 0, KEY_SET_VALUE, &h) != ERROR_SUCCESS) return false;
+        LSTATUS r = RegDeleteValueW(h, nullptr);
+        RegCloseKey(h);
+        if (r != ERROR_SUCCESS && r != ERROR_FILE_NOT_FOUND) return false;
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, k.c_str());
+        return true;
+    }
     HKEY h;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, k.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &h, nullptr) != ERROR_SUCCESS) return false;
     std::wstring v = wide(*value);

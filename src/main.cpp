@@ -186,7 +186,12 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
     FontSetter setter;
     bool ready = glyphs.init();
     if (ready) setter.set(glyphs, font, Window::systemDpi());
-    if (!go.get() || !ready) return;
+    if (!go.get()) return;
+    if (!ready) {
+        win.alert("Cannot load a font for the terminal.");
+        win.requestClose();
+        return;
+    }
     unsigned appliedDpi = 0;
     bool blinking = true, firstFrame = true;
     std::string shownTitle;
