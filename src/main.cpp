@@ -1,3 +1,4 @@
+#include "../shell/thunks9x.h"
 #include "../shell/cli.h"
 #include "glyphs.h"
 #include "cpu_renderer.h"

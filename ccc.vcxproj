@@ -143,6 +143,7 @@
     <ClInclude Include="shell\server.h" />
     <ClInclude Include="shell\shell.h" />
     <ClInclude Include="shell\simd.h" />
+    <ClInclude Include="shell\thunks9x.h" />
     <ClInclude Include="shell\unicode.h" />
     <ClInclude Include="shell\util.h" />
     <ClInclude Include="shell\vt.h" />

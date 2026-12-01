@@ -637,7 +637,7 @@ private:
     void showProgress(int state, int value) {
         if (!taskbar) {
             winx::comInit(COINIT_APARTMENTTHREADED);
-            if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&taskbar))) || FAILED(taskbar->HrInit())) {
+            if (FAILED(winx::comCreate(CLSID_TaskbarList, IID_PPV_ARGS(&taskbar))) || FAILED(taskbar->HrInit())) {
                 if (taskbar) taskbar->Release();
                 taskbar = nullptr;
                 return;
@@ -760,7 +760,11 @@ private:
                 // No compositor (XP, Vista/7 without Aero): Windows would paint its frame inside the window, so the
                 // whole window is client area. Maximized, the window reaches past the screen by the frame width.
                 auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
-                if (maximized()) InflateRect(&params->rgrc[0], -resizeBorder(), -resizeBorder());
+                if (maximized()) {
+                    RECT& r = params->rgrc[0];
+                    int b = resizeBorder();
+                    r = { r.left + b, r.top + b, r.right - b, r.bottom - b };
+                }
                 return 0;
             }
             if (wp && !fullscreen) {

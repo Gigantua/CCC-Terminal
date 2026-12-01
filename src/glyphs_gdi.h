@@ -64,11 +64,14 @@ public:
         SetBkMode(dc, TRANSPARENT);
         SetTextAlign(dc, TA_BASELINE | TA_LEFT | TA_NOUPDATECP);
         bool transformed = scale != 1.0f || dx != 0 || dy != 0;
-        if (transformed && SetGraphicsMode(dc, GM_ADVANCED)) {
+        // World transforms are Windows NT only: looked up, so Windows 95 loads ccc without them.
+        static const auto setTransform = winx::proc9x<BOOL(WINAPI*)(HDC, const XFORM*)>(L"gdi32.dll", "SetWorldTransform");
+        static const auto modifyTransform = winx::proc9x<BOOL(WINAPI*)(HDC, const XFORM*, DWORD)>(L"gdi32.dll", "ModifyWorldTransform");
+        if (transformed && setTransform && modifyTransform && SetGraphicsMode(dc, GM_ADVANCED)) {
             XFORM x = { scale, 0, 0, scale, dx, dy };
-            SetWorldTransform(dc, &x);
+            setTransform(dc, &x);
             TextOutW(dc, 0, baseline, text.data(), (int)text.size());
-            ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
+            modifyTransform(dc, nullptr, MWT_IDENTITY);
             SetGraphicsMode(dc, GM_COMPATIBLE);
         }
         else TextOutW(dc, (int)std::lround(dx), (int)std::lround(dy) + baseline, text.data(), (int)text.size());

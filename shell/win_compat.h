@@ -364,22 +364,31 @@ inline bool updateLayeredWindow(HWND hwnd, HDC screen, POINT* at, SIZE* size, HD
     return fn && fn(hwnd, screen, at, size, memory, origin, 0, blend, ULW_ALPHA);
 }
 
-// The character a key makes in the current layout: ToUnicodeEx, else (Windows 9x) ToAsciiEx in the ANSI code page.
+// The character a key makes in the current layout: ToUnicodeEx, else (Windows 9x) ToAscii in the ANSI code page.
 inline int keyChar(UINT vk, UINT scan, const BYTE* keys, wchar_t* out, int size) {
-    static const auto fn = proc9x<int(WINAPI*)(UINT, UINT, const BYTE*, LPWSTR, int, UINT, HKL)>(L"user32.dll", "ToUnicodeEx");
-    if (fn) return fn(vk, scan, keys, out, size, 4 /* no keyboard state change, Windows 10 1607 */, GetKeyboardLayout(0));
+    static const auto toUnicode = proc9x<int(WINAPI*)(UINT, UINT, const BYTE*, LPWSTR, int, UINT, HKL)>(L"user32.dll", "ToUnicodeEx");
+    static const auto layout = proc9x<HKL(WINAPI*)(DWORD)>(L"user32.dll", "GetKeyboardLayout");
+    if (toUnicode && layout) return toUnicode(vk, scan, keys, out, size, 4 /* no keyboard state change, Windows 10 1607 */, layout(0));
     WORD c[2] = {};
-    int n = ToAsciiEx(vk, scan, keys, c, 0, GetKeyboardLayout(0));
+    int n = ToAscii(vk, scan, keys, c, 0);
     if (n <= 0) return n;
     char a[2] = { (char)c[0], (char)c[1] };
     return MultiByteToWideChar(CP_ACP, 0, a, n, out, size);
 }
 
-// CoInitializeEx is not in Windows 95's ole32 (without DCOM); CoInitialize is the apartment-threaded case.
+// COM, looked up so that ccc does not import ole32.dll: CoInitializeEx is not in Windows 95's ole32 (without DCOM);
+// CoInitialize is the apartment-threaded case.
 inline HRESULT comInit(DWORD model) {
-    static const auto fn = proc9x<HRESULT(WINAPI*)(LPVOID, DWORD)>(L"ole32.dll", "CoInitializeEx");
-    if (fn) return fn(nullptr, model);
-    return model == COINIT_APARTMENTTHREADED ? CoInitialize(nullptr) : E_NOTIMPL;
+    static const auto ex = proc9x<HRESULT(WINAPI*)(LPVOID, DWORD)>(L"ole32.dll", "CoInitializeEx");
+    static const auto plain = proc9x<HRESULT(WINAPI*)(LPVOID)>(L"ole32.dll", "CoInitialize");
+    if (ex) return ex(nullptr, model);
+    return model == COINIT_APARTMENTTHREADED && plain ? plain(nullptr) : E_NOTIMPL;
+}
+
+inline HRESULT comCreate(REFCLSID cls, REFIID iid, void** out) {
+    static const auto fn = proc9x<HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*)>(L"ole32.dll", "CoCreateInstance");
+    *out = nullptr;
+    return fn ? fn(cls, nullptr, CLSCTX_INPROC_SERVER, iid, out) : E_NOTIMPL;
 }
 
 // DWM window attributes (dwmapi.dll is Windows Vista and later).
