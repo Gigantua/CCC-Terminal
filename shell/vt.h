@@ -17,7 +17,8 @@ struct Attr {
     uint32_t fg = COLOR_DEFAULT, bg = COLOR_DEFAULT;
     uint16_t flags = 0, link = 0;
     uint32_t underlineColor = COLOR_DEFAULT;
-    bool operator==(const Attr&) const = default;
+    bool operator==(const Attr& o) const { return fg == o.fg && bg == o.bg && flags == o.flags && link == o.link && underlineColor == o.underlineColor; }
+    bool operator!=(const Attr& o) const { return !(*this == o); }
     int underline() const { return flags & UNDERLINE ? (flags & UNDERLINE_STYLE ? flags >> UNDERLINE_SHIFT & 7 : UNDERLINE_SINGLE) : UNDERLINE_NONE; }
 };
 

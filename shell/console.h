@@ -1,6 +1,5 @@
 #pragma once
 #include <algorithm>
-#include <bit>
 #include <atomic>
 #include <climits>
 #include <cstdint>

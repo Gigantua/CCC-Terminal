@@ -76,7 +76,7 @@ private:
         void remove(OutputBuffer* b) {
             {
                 std::lock_guard<std::mutex> l(m);
-                std::erase(buffers, b);
+                ccc::eraseValue(buffers, b);
                 OutputBuffer* self = b;
                 lastWriter.compare_exchange_strong(self, nullptr);
             }

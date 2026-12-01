@@ -71,7 +71,7 @@ public:
         if (args.empty() || args[0].empty()) args.assign(1, exe);
         auto argv = os::pointers(args);
         std::vector<std::string> env = os::environment();
-        std::erase_if(env, [](const std::string& e) { return e.rfind("TERM=", 0) == 0 || e.rfind("COLORTERM=", 0) == 0; });
+        ccc::eraseIf(env, [](const std::string& e) { return e.rfind("TERM=", 0) == 0 || e.rfind("COLORTERM=", 0) == 0; });
         env.push_back("TERM=xterm-256color");
         env.push_back("COLORTERM=truecolor");
         auto envp = os::pointers(env);

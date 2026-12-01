@@ -23,12 +23,12 @@ public:
     }
 
     const std::string* find(std::string_view name) const {
-        auto it = vars.find(name);
+        auto it = vars.find(hashKey(name));
         return it == vars.end() ? nullptr : &it->second;
     }
 
     void set(const std::string& name, const std::string* value) {
-        auto it = vars.find(std::string_view(name));
+        auto it = vars.find(name);
         if (value) {
             if (it == vars.end()) vars.emplace(name, *value);
             else it->second = *value;
@@ -61,9 +61,9 @@ private:
     struct NoCaseHash {
         using is_transparent = void;
         size_t operator()(std::string_view s) const {
-            size_t h = 1469598103934665603ull;
+            uint64_t h = 1469598103934665603ull;
             for (char c : s) h = (h ^ (unsigned char)(c >= 'a' && c <= 'z' ? c - 32 : c)) * 1099511628211ull;
-            return h;
+            return (size_t)(h ^ h >> 32);
         }
     };
     struct NoCaseEqual {

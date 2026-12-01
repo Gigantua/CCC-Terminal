@@ -63,7 +63,7 @@ inline int Shell::waitChild(os::Process& process) {
     { std::lock_guard<std::mutex> lock(childMutex); children.push_back(process); }
     if (interrupted) os::interruptProcess(process);
     int code = os::waitProcess(process);
-    { std::lock_guard<std::mutex> lock(childMutex); std::erase(children, process); }
+    { std::lock_guard<std::mutex> lock(childMutex); ccc::eraseValue(children, process); }
     return code;
 }
 

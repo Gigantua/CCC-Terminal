@@ -91,7 +91,6 @@ inline std::string withSlash(const std::string& d) { return d.empty() || isSlash
 inline std::string upperExtension(const std::string& path) { return upper(path.substr((std::min)(path.size(), path.rfind('.')))); }
 inline bool isBatchExtension(const std::string& upperExt) { return upperExt == ".BAT" || upperExt == ".CMD"; }
 
-inline std::filesystem::path fsPath(const std::string& s) { return std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()); }
 
 inline uint64_t freeSpace(const std::string& path) {
     std::error_code ec;
