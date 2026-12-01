@@ -158,7 +158,7 @@ private:
 
 constexpr std::chrono::milliseconds QUIT_WAIT{ 3000 };
 
-static bool joinWithin(std::thread& t, std::future<void>& done) {
+static bool joinWithin(os::Thread& t, std::future<void>& done) {
     if (done.wait_for(QUIT_WAIT) != std::future_status::ready) {
         t.detach();
         return false;
@@ -258,6 +258,11 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         if (title != shownTitle) { win.setTitle(title); shownTitle = title; }
         const screen::View& view = tab->shown;
         if (!view.frame.cols) continue;
+        // Minimized: nothing to draw, and no cursor blink to wake up for until the window is restored.
+        if (win.minimized()) {
+            blinking = false;
+            continue;
+        }
         win.setPointer(pointerNamed(view.frame.pointer));
         gpu.resize(w, h);
         gpu.beginFrame();
@@ -342,19 +347,20 @@ static int runWindow(const Options& opt) {
     // Each thread says when it ends, so quitting can stop waiting for one stuck in a driver call.
     std::promise<void> renderEnded, gpuEnded;
     std::future<void> renderDone = renderEnded.get_future(), gpuDone = gpuEnded.get_future();
-    std::thread render([&] {
+    os::Thread render([&] {
         renderLoop(win, tabs, renderer, handover, go, session, inputs, opt, font, quit, exitCode);
-        renderEnded.set_value_at_thread_exit();
+        renderEnded.set_value();
+        win.renderEnded();
     });
     std::filesystem::path settingsFile = WindowSettings::path();
     std::filesystem::path pipelineCache = settingsFile.empty() ? settingsFile : settingsFile.parent_path() / "pipeline.bin";
     // CCC_GPU=0 keeps the CPU renderer: for broken drivers, and to test it.
     const char* gpuWanted = getenv("CCC_GPU");
     bool useGpu = !gpuWanted || strcmp(gpuWanted, "0") != 0;
-    std::thread gpuStart([&] {
+    os::Thread gpuStart([&] {
         struct Ended {
             std::promise<void>& p;
-            ~Ended() { p.set_value_at_thread_exit(); }
+            ~Ended() { p.set_value(); }
         } ended{ gpuEnded };
         // The driver loads its libraries under the process's loader lock, which the window and the font need as well:
         // start once the first frame is on screen.
@@ -455,11 +461,16 @@ static int run(const std::vector<std::string>& args) {
         t.lineWrap = opt.lineWrap;
         t.exitAfterRun = opt.exitAfterRun;
         t.run = opt.run;
-        return TabProcess().run(t);
+        // Ends without destructors: the console server's thread serves console programs for the life of the process
+        // and would otherwise run on into the freed server. Everything the window needs was sent before run returns.
+        int code = (new TabProcess)->run(t);
+        std::fflush(nullptr);
+        _exit(code);
     }
     // A desktop launcher or systemd starts ccc with stdin on /dev/null and stdout on the journal: open the window.
     opt.detached = os::detachedStart();
     if (!windowSwitch && (shellSwitch || (os::stdRedirected() && !opt.detached))) return ccc::cliMain();
+    os::releaseOwnConsole();
     os::ignoreConsoleInterrupts();
     return runWindow(opt);
 }

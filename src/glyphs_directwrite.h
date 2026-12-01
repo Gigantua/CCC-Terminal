@@ -1,22 +1,17 @@
 #pragma once
-#include <d2d1.h>
-#include <dwrite_2.h>
-#include <wincodec.h>
-#include <wrl/client.h>
+#include "dwrite_compat.h"
+#include "glyphs_gdi.h"
 #include <array>
 #include <cmath>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include "../shell/console.h"
 #include "boxdraw.h"
 
-#pragma comment(lib, "d2d1.lib")
-#pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
-
-using Microsoft::WRL::ComPtr;
 
 // Collects the glyph runs a text layout draws (after font fallback and shaping), so they can be rasterized without
 // Direct2D: its render target takes ~30 ms to create, longer than everything else before the first frame.
@@ -66,28 +61,35 @@ public:
     }
 };
 
-struct FontMetrics {
-    int cellW = 8, cellH = 16;
-    int baseline = 12;
-    int underlineTop = 14, underlineBottom = 15;
-    int strikeTop = 8, strikeBottom = 9;
-};
-
 class GlyphCache {
 public:
     static constexpr uint32_t COLOR_GLYPH = 8;
     static constexpr int STYLES = 4, MAX_CELLS = 8;
 
-    // Direct2D and WIC draw color glyphs (emoji) only, and start with the first one.
+    // Direct2D and WIC draw color glyphs (emoji) only, and start with the first one. Without DirectWrite (Windows XP)
+    // GDI draws every glyph.
     bool init() {
         if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
-        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf())))) return false;
-        dwrite.As(&dwrite2);
-        return SUCCEEDED(dwrite->CreateRenderingParams(&rendering));
+        // dwrite.dll and d2d1.dll are looked up at run time: Windows XP has neither.
+        auto createFactory = winx::proc<HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**)>(L"dwrite.dll", "DWriteCreateFactory");
+        if (createFactory && SUCCEEDED(createFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf())))) {
+            dwrite.As(&dwrite2);
+            if (SUCCEEDED(dwrite->CreateRenderingParams(&rendering))) return true;
+        }
+        dwrite.Reset();
+        dwrite2.Reset();
+        gdi = std::make_unique<GdiText>();
+        return gdi->ready();
     }
 
     bool setFont(const std::string& name, float pixelSize) {
         std::wstring requested = ccc::W(name);
+        if (gdi) {
+            std::wstring chosen;
+            if (!gdi->setFont(requested, pixelSize, m, chosen)) return false;
+            fontFamily = ccc::U(chosen);
+            return true;
+        }
         std::wstring family = installed(requested) ? requested : installed(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas";
         if (!measure(family, pixelSize)) return false;
         static const DWRITE_FONT_WEIGHT weights[STYLES] = { DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_BOLD };
@@ -168,6 +170,7 @@ private:
     ComPtr<IWICBitmap> bitmap;
     ComPtr<ID2D1RenderTarget> target;
     ComPtr<ID2D1SolidColorBrush> brush;
+    std::unique_ptr<GdiText> gdi;
     std::string fontFamily;
     FontMetrics m;
     uint32_t* atlas = nullptr;
@@ -235,8 +238,11 @@ private:
     // The bitmap and render target color glyphs are drawn into, made with the first one.
     bool colorTarget() {
         if (target) return true;
-        if (!d2d && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf()))) return false;
-        if (!wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return false;
+        if (!d2d) {
+            auto createFactory = winx::proc<HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**)>(L"d2d1.dll", "D2D1CreateFactory");
+            if (!createFactory || FAILED(createFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, reinterpret_cast<void**>(d2d.GetAddressOf())))) return false;
+        }
+        if (!wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(wic.ReleaseAndGetAddressOf())))) return false;
         if (FAILED(wic->CreateBitmap(MAX_CELLS * m.cellW, m.cellH, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap))) return false;
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
@@ -312,6 +318,7 @@ private:
         nextTile += width;
         std::wstring utf16;
         for (char32_t cp : text) if (cp < Console::SIZED) unicode::appendUtf16(utf16, cp);
+        if (gdi) return rasterizeGdi(text, utf16, style, width, tile);
         ComPtr<IDWriteTextLayout> layout;
         if (FAILED(dwrite->CreateTextLayout(utf16.data(), (UINT32)utf16.size(), formats[style].Get(), (float)(MAX_CELLS * m.cellW), (float)m.cellH, &layout))) return tile;
         Console::Sizing z;
@@ -362,6 +369,29 @@ private:
             }
         }
         return tile | (colored ? COLOR_GLYPH << 24 : 0);
+    }
+
+    // The same placement as the DirectWrite path, with the advance width standing in for the ink's right edge.
+    uint32_t rasterizeGdi(const std::u32string& text, const std::wstring& utf16, int style, int width, uint32_t tile) {
+        Console::Sizing z;
+        bool scaled = Console::sizingOf(text.data(), text.size(), z) && z.scaled();
+        float k = scaled ? z.s * (z.d ? (float)z.n / z.d : 1.0f) : 1.0f, ox = 0, oy = 0;
+        int cells = scaled ? z.w : width;
+        float room = (float)(cells * m.cellW), ink = gdi->width(utf16, style);
+        float fit = ink > room + 0.5f ? room / ink : 1.0f;
+        if (scaled) {
+            ox = alignedOffset(z.h, width * m.cellW - room * k);
+            oy = alignedOffset(z.v, (z.s - k) * m.cellH) - z.row * m.cellH;
+        }
+        int w = width * m.cellW, h = m.cellH;
+        std::vector<uint8_t> coverage;
+        gdi->draw(utf16, style, m.baseline, fit * k, ox, k * (1 - fit) * m.baseline + oy, w, h, coverage);
+        for (int t = 0; t < width; ++t) {
+            uint32_t* dst = atlas + (size_t)(tile + t) * tileTexels();
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < m.cellW; ++x) dst[y * m.cellW + x] = coverage[(size_t)y * w + t * m.cellW + x] * 0x01010101u;
+        }
+        return tile;
     }
 
     static float alignedOffset(int align, float room) { return align == 1 ? room : align == 2 ? room / 2 : 0;

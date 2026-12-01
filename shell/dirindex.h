@@ -70,9 +70,9 @@ public:
                 for (size_t k = i; k < ds.size(); ++k) if (ds[k]->stale && std::find(pending.begin(), pending.end(), ds[k]) == pending.end()) pending.push_back(ds[k]);
                 os::forEachParallel(pending.begin(), pending.end(), [](Dir* p) { load(*p); });
             }
-            if (bare && d.files.contains(key) && accept(i, "")) { dirIndex = i; ext.clear(); return true; }
+            if (bare && d.files.count(key) && accept(i, "")) { dirIndex = i; ext.clear(); return true; }
             for (size_t e = 0; e < keyedExts.size(); ++e)
-                if (d.files.contains(key + keyedExts[e]) && accept(i, exts[e])) { dirIndex = i; ext = exts[e]; return true; }
+                if (d.files.count(key + keyedExts[e]) && accept(i, exts[e])) { dirIndex = i; ext = exts[e]; return true; }
         }
         return false;
     }

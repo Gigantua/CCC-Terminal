@@ -9,7 +9,7 @@ inline void writeStdout(const std::string& s) { os::write(os::stdHandle(1), s.da
 class Headless {
 public:
     int run(const std::string& path) {
-        std::ifstream in(std::filesystem::path(std::u8string(path.begin(), path.end())));
+        std::ifstream in(ccc::fsPath(path));
         if (!in) { print("cannot open " + path + "\n"); return 1; }
         term.metrics.cellW = term.metrics.cellH = 1;
         term.barWidth = 0;

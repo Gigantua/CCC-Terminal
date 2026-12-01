@@ -73,6 +73,8 @@ inline bool detachedStart() {
     return fstat(0, &s) != 0 || !(S_ISREG(s.st_mode) || S_ISFIFO(s.st_mode) || S_ISSOCK(s.st_mode));
 }
 
+inline void releaseOwnConsole() {}
+
 // An app started from Finder, the Dock or a desktop launcher gets the service manager's environment, without what
 // ~/.profile, ~/.bashrc or ~/.zshrc add (Homebrew, ~/.local/bin, ...). Ask the user's login shell for its environment once
 // and adopt it, so tabs find the same commands a terminal does. -i because many rc files return early when not interactive.

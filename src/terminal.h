@@ -45,7 +45,7 @@ public:
         }
         shell = std::make_unique<ccc::Shell>(host);
         host.atPrompt = &shell->atPrompt;
-        shellThread = std::thread([this] {
+        shellThread = os::Thread([this] {
             host.con.write(ccc::Shell::banner());
             try {
                 shell->applyRegistryDefaults();
@@ -186,7 +186,7 @@ public:
 
 private:
     std::unique_ptr<ccc::Shell> shell;
-    std::thread shellThread;
+    os::Thread shellThread;
     LineEdit line;
     size_t historyPos = 0, searchPos = SIZE_MAX;
     int pendingKey = 0;

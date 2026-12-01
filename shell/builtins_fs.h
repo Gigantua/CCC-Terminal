@@ -495,7 +495,7 @@ inline int Shell::cmdDel(const std::string& args, Ctx& c) {
         std::string p = fullPath(unquote(p0));
         uint32_t a = os::attributes(p);
         if (a != os::ATTR_INVALID && (a & os::ATTR_DIRECTORY)) p += slashStar;
-        if (!quiet && (p.ends_with(slashStar) || p.ends_with(slashStar + ".*"))) {
+        if (!quiet && (ccc::endsWith(p, slashStar) || ccc::endsWith(p, slashStar + ".*"))) {
             c.out.write(message(Msg::AreYouSure, { dirOf(p) + "*" }));
             std::string ans;
             if (!readAnswer(ans, c) || answerKey(ans, Msg::NoYesKeys, "NY") != 'Y') continue;

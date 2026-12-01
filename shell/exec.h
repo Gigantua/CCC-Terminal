@@ -70,7 +70,7 @@ inline int Shell::execPipe(Node* n, Ctx& c) {
     right.in = Source{ r };
     pushLocal();
     struct Restore { Shell* s; size_t depth; ~Restore() { while (s->locals.size() >= depth) s->endlocal(); } } restore{ this, locals.size() };
-    std::thread t([&] {
+    os::Thread t([&] {
         {
             OutputBuffer pipeOut(nullptr, w);
             pipeOut.setUtf16(unicodeOutput);

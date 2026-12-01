@@ -136,7 +136,7 @@ inline const char* englishMessage(Msg id) {
 inline std::string messageText(Msg id, unsigned page) {
     std::string text = os::cmdMessage((unsigned)id);
     if (text.empty()) return englishMessage(id);
-    if (text.ends_with("\r\n")) text.resize(text.size() - 2);
+    if (ccc::endsWith(text, "\r\n")) text.resize(text.size() - 2);
     return os::encodeText(text, page);
 }
 

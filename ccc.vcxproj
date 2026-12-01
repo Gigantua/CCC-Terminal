@@ -9,17 +9,25 @@
       <Configuration>Release</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{6C3C1A52-0D7E-4C1B-9A55-3E2F7B8C0CCC}</ProjectGuid>
     <RootNamespace>ccc</RootNamespace>
-    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion Condition="'$(Platform)'=='x64'">10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <PlatformToolset>v143</PlatformToolset>
     <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+  <!-- Win32 is the Windows XP build: the VS2017 XP toolset, x87 floating point for Pentium II-class CPUs. -->
+  <PropertyGroup Condition="'$(Platform)'=='Win32'" Label="Configuration">
+    <PlatformToolset>v141_xp</PlatformToolset>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
     <UseDebugLibraries>true</UseDebugLibraries>
@@ -32,6 +40,8 @@
   <PropertyGroup>
     <OutDir>$(ProjectDir)bin\</OutDir>
     <IntDir>$(ProjectDir)obj\$(Configuration)\</IntDir>
+    <OutDir Condition="'$(Platform)'=='Win32'">$(ProjectDir)bin\xp\</OutDir>
+    <IntDir Condition="'$(Platform)'=='Win32'">$(ProjectDir)obj\$(Configuration)-xp\</IntDir>
     <TargetName>ccc</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup>
@@ -44,9 +54,18 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <DelayLoadDLLs>dwrite.dll;d2d1.dll;shell32.dll;ole32.dll;mpr.dll;dwmapi.dll;user32.dll;gdi32.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+      <DelayLoadDLLs>shell32.dll;ole32.dll;mpr.dll;user32.dll;gdi32.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <AdditionalLibraryDirectories>$(VULKAN_SDK)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Platform)'=='Win32'">
+    <ClCompile>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <EnableEnhancedInstructionSet>NoExtensions</EnableEnhancedInstructionSet>
+    </ClCompile>
+    <Link>
+      <MinimumRequiredVersion>5.01</MinimumRequiredVersion>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -86,6 +105,7 @@
     <ClInclude Include="shell\cli.h" />
     <ClInclude Include="shell\clipboard_transfer.h" />
     <ClInclude Include="shell\condrv.h" />
+    <ClInclude Include="shell\compat.h" />
     <ClInclude Include="shell\console.h" />
     <ClInclude Include="shell\cursors.h" />
     <ClInclude Include="shell\dirindex.h" />
@@ -114,12 +134,15 @@
     <ClInclude Include="shell\unicode.h" />
     <ClInclude Include="shell\util.h" />
     <ClInclude Include="shell\vt.h" />
+    <ClInclude Include="shell\win_compat.h" />
     <ClInclude Include="src\boxdraw.h" />
     <ClInclude Include="src\channel.h" />
     <ClInclude Include="src\clipboard.h" />
     <ClInclude Include="src\folders.h" />
     <ClInclude Include="src\glyphs.h" />
+    <ClInclude Include="src\dwrite_compat.h" />
     <ClInclude Include="src\glyphs_directwrite.h" />
+    <ClInclude Include="src\glyphs_gdi.h" />
     <ClInclude Include="src\gpu_data.h" />
     <ClInclude Include="src\gpu_vulkan.h" />
     <ClInclude Include="src\handoff.h" />

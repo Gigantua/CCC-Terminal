@@ -63,7 +63,7 @@ inline int Shell::waitChild(os::Process& process) {
     { std::lock_guard<std::mutex> lock(childMutex); children.push_back(process); }
     if (interrupted) os::interruptProcess(process);
     int code = os::waitProcess(process);
-    { std::lock_guard<std::mutex> lock(childMutex); std::erase(children, process); }
+    { std::lock_guard<std::mutex> lock(childMutex); ccc::eraseValue(children, process); }
     return code;
 }
 
@@ -154,13 +154,13 @@ inline int Shell::spawn(const std::string& exe, const std::string& cmdline, Ctx&
         os::close(inWrite);
         return notRun(c, systemMessage(err));
     }
-    std::thread pump;
+    os::Thread pump;
     bool pumpConsole = false;
     if (outRead != os::NO_HANDLE) {
         Sink sink = pumpOut ? c.out : c.err;
         pumpConsole = sink.con && !sink.buf && !sink.discard;
         const os::Process* writer = pumpConsole && wait ? &process : nullptr;
-        pump = std::thread([outRead, sink, pumpConsole, writer] {
+        pump = os::Thread([outRead, sink, pumpConsole, writer] {
             if (pumpConsole) pumpToConsole(outRead, *sink.con, writer);
             else pumpToSink(outRead, sink);
             os::close(outRead);

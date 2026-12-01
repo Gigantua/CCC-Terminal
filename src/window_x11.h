@@ -147,6 +147,9 @@ public:
     StripHover stripHover() const { return { hoverTab.load(), hoverClose.load(), hoverPlus.load(), ownDrop >= 0 ? ownDrop.load() : dropSlot.get(), liftedTab.load() }; }
 
     bool maximized() const { return maximizedNow; }
+    bool minimized() const { return false; }
+    // Only Windows waits on an event for the render thread's end; here finish() waits on the future.
+    void renderEnded() {}
 
     static unsigned systemDpi() { return 96; }
 
@@ -175,7 +178,7 @@ public:
     }
 
     // False (and detached) if the render thread has not ended within the limit.
-    bool finish(std::thread& render, std::future<void>& done, std::chrono::milliseconds limit) {
+    bool finish(os::Thread& render, std::future<void>& done, std::chrono::milliseconds limit) {
         if (done.wait_for(limit) != std::future_status::ready) {
             render.detach();
             return false;

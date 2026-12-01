@@ -14,7 +14,7 @@ inline int Shell::cmdMore(const std::string& args, Ctx& c) {
         if (u == "/E") continue;
         if (u == "/S") squeeze = true;
         else if (u == "/C") clearFirst = true;
-        else if (u == "/P" || u.starts_with("/T")) continue;
+        else if (u == "/P" || ccc::startsWith(u, "/T")) continue;
         else if (a[0] == '+') skip = atoi(a.c_str() + 1);
         else files.push_back(unquote(a));
     }
@@ -218,8 +218,8 @@ inline int Shell::cmdMode(const std::string& args, Ctx& c) {
     for (auto& w : words) {
         std::string u = upper(w);
         size_t comma = u.find(',');
-        if (u.starts_with("COLS=")) { cols = atoi(u.c_str() + 5); change = true; }
-        else if (u.starts_with("LINES=")) { rows = atoi(u.c_str() + 6); change = true; }
+        if (ccc::startsWith(u, "COLS=")) { cols = atoi(u.c_str() + 5); change = true; }
+        else if (ccc::startsWith(u, "LINES=")) { rows = atoi(u.c_str() + 6); change = true; }
         else if (comma != std::string::npos && isdigit((unsigned char)u[0])) { cols = atoi(u.c_str()); rows = atoi(u.c_str() + comma + 1); change = true; }
         else if (isdigit((unsigned char)u[0])) { cols = atoi(u.c_str()); change = true; }
         else { c.err.line("Invalid parameter - " + w); return 1; }
@@ -242,7 +242,7 @@ inline int Shell::cmdDoskey(const std::string& args, Ctx& c) {
     std::string a = trim(args);
     std::string u = upper(a);
     if (u.empty()) return 0;
-    if (u.starts_with("/MACROS")) {
+    if (ccc::startsWith(u, "/MACROS")) {
         for (auto& [key, macro] : macros) c.out.line(macro.first + "=" + macro.second);
         return 0;
     }
@@ -253,8 +253,8 @@ inline int Shell::cmdDoskey(const std::string& args, Ctx& c) {
     if (u == "/REINSTALL") { macros.clear(); host.clearHistory(); return 0; }
     if (u == "/INSERT") { host.setInsertMode(true); return 0; }
     if (u == "/OVERSTRIKE") { host.setInsertMode(false); return 0; }
-    if (u.starts_with("/LISTSIZE=") || u.starts_with("/EXENAME=")) return 0;
-    if (u.starts_with("/MACROFILE=")) {
+    if (ccc::startsWith(u, "/LISTSIZE=") || ccc::startsWith(u, "/EXENAME=")) return 0;
+    if (ccc::startsWith(u, "/MACROFILE=")) {
         std::string path = unquote(a.substr(11));
         std::string text;
         if (!readFile(path, text)) return fail(c);

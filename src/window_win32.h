@@ -1,15 +1,8 @@
 #pragma once
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "../shell/win_compat.h"
 #include <delayimp.h>
 #include <windowsx.h>
 #include <shellapi.h>
-#include <dwmapi.h>
 #include <shobjidl.h>
 #include "vulkan_api.h"
 #include <mutex>
@@ -30,7 +23,6 @@
 #include <thread>
 #include "strip.h"
 
-#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "ole32.lib")
 
 class Window {
@@ -65,10 +57,13 @@ public:
 
     bool maximized() const { return IsZoomed(hwnd) != 0; }
 
+    // Minimized: width and height keep the restored size, so the tabs keep their layout; nothing is drawn.
+    bool minimized() const { return iconic; }
+
     static void adoptLoginEnvironment(bool) {}
 
     // Paces a swapchain that does not wait for the display itself (MAILBOX) to the desktop's refresh.
-    static void waitForCompositor() { DwmFlush(); }
+    static void waitForCompositor() { winx::dwmFlush(); }
 
     static std::vector<const char*> surfaceExtensions() { return { VK_KHR_WIN32_SURFACE_EXTENSION_NAME }; }
 
@@ -161,7 +156,7 @@ public:
             auto* s = reinterpret_cast<Search*>(lp);
             RECT r;
             BOOL cloaked = FALSE;
-            DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+            winx::dwmGetAttribute(w, winx::DWM_CLOAKED, &cloaked, sizeof(cloaked));
             if (!IsWindowVisible(w) || IsIconic(w) || cloaked || (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT) || !GetWindowRect(w, &r) || !PtInRect(&r, s->at))
                 return TRUE;
             wchar_t cls[8] = {};
@@ -184,18 +179,21 @@ public:
     void progress(int state, int value) { PostMessageW(hwnd, WM_PROGRESS, (WPARAM)state, (LPARAM)value); }
 
     void notify(const std::string& title, const std::string& body) {
-        NOTIFYICONDATAW n = { sizeof(n) };
+        NOTIFYICONDATAW n = { notifySize() };
         n.hWnd = hwnd;
         n.uID = 1;
         n.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
         n.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
-        n.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        n.dwInfoFlags = NIIF_INFO | (winx::atLeast(6, 1) ? NIIF_RESPECT_QUIET_TIME : 0);
         wcsncpy_s(n.szTip, L"ccc", _TRUNCATE);
         wcsncpy_s(n.szInfoTitle, ccc::W(title.empty() ? std::string("ccc") : title).c_str(), _TRUNCATE);
         wcsncpy_s(n.szInfo, ccc::W(body.empty() ? title : body).c_str(), _TRUNCATE);
         if (!trayIcon) trayIcon = Shell_NotifyIconW(NIM_ADD, &n) != FALSE;
         else Shell_NotifyIconW(NIM_MODIFY, &n);
     }
+
+    // Windows XP takes the notification icon data only up to its balloon fields.
+    static DWORD notifySize() { return winx::atLeast(6, 0) ? (DWORD)sizeof(NOTIFYICONDATAW) : (DWORD)NOTIFYICONDATAW_V3_SIZE; }
 
     void setClipboard(const std::string& text) { clipboard::set(hwnd, text); }
 
@@ -211,20 +209,23 @@ public:
     bool closedValid = false;
 
     static unsigned systemDpi() {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        return GetDpiForSystem();
+        winx::becomeDpiAware();
+        return winx::systemDpi();
     }
 
     void alert(const std::string& text) { MessageBoxW(hwnd, ccc::W(text).c_str(), L"ccc", MB_ICONERROR); }
 
     // Waits for the render thread, serving messages meanwhile: it may send some. False (and detached) if it has not
     // ended within the limit.
-    bool finish(std::thread& render, std::future<void>&, std::chrono::milliseconds limit) {
-        HANDLE h = render.native_handle();
-        ULONGLONG end = GetTickCount64() + (ULONGLONG)limit.count();
+    // The render job calls this as it ends: the render thread is a pooled one that lives on, so finish() waits for this.
+    void renderEnded() { SetEvent(renderDone); }
+
+    // Keeps the window answering while the render thread ends; false (and detached) if it has not within the limit.
+    bool finish(os::Thread& render, std::future<void>&, std::chrono::milliseconds limit) {
+        ULONGLONG end = winx::tickCount64() + (ULONGLONG)limit.count();
         for (;;) {
-            ULONGLONG now = GetTickCount64();
-            DWORD r = MsgWaitForMultipleObjects(1, &h, FALSE, now < end ? (DWORD)(end - now) : 0, QS_ALLINPUT);
+            ULONGLONG now = winx::tickCount64();
+            DWORD r = MsgWaitForMultipleObjects(1, &renderDone, FALSE, now < end ? (DWORD)(end - now) : 0, QS_ALLINPUT);
             if (r == WAIT_OBJECT_0) break;
             if (r != WAIT_OBJECT_0 + 1) {
                 render.detach();
@@ -269,37 +270,56 @@ public:
         RegisterClassExW(&wc);
         DWORD style = WS_OVERLAPPEDWINDOW;
         RECT r = { 0, 0, clientW, clientH };
-        AdjustWindowRectExForDpi(&r, style, FALSE, 0, GetDpiForSystem());
+        // Without the compositor the whole window is client area (see WM_NCCALCSIZE): no frame to add.
+        if (winx::dwmComposited()) winx::adjustWindowRect(&r, style, 0, winx::systemDpi());
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"ccc", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
                                nullptr, nullptr, instance, this);
         if (!hwnd) return false;
+        // XP's Luna theme would cut the top corners round with a window region and paint its blue frame.
+        if (!winx::dwmComposited()) winx::unthemeWindow(hwnd);
         BOOL dark = TRUE;
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        winx::dwmSetAttribute(hwnd, winx::DWM_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         // No zoom-and-fade on opening: the first frame is ready at once, and the animation would show it small and faint
         // for ~200 ms. Windows with animations turned off open the same way.
         BOOL still = TRUE;
-        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &still, sizeof(still));
+        winx::dwmSetAttribute(hwnd, winx::DWM_TRANSITIONS_FORCEDISABLED, &still, sizeof(still));
         useDarkMenus();
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        STARTUPINFOW si = { sizeof(si) };
+        GetStartupInfoW(&si);
+        WORD show = (si.dwFlags & STARTF_USESHOWWINDOW) ? si.wShowWindow : (WORD)SW_SHOWNORMAL;
+        bool minimized = show == SW_SHOWMINNOACTIVE || show == SW_SHOWMINIMIZED || show == SW_MINIMIZE || show == SW_FORCEMINIMIZE;
+        // Like any app, ccc is activated only by its first show, as the launcher asked. It shows without activation to
+        // skip the input method and accessibility set-up before the first paint, and takes the focus after the first
+        // frame only where that show would have taken it: an ordinary show, and the foreground unchanged since start.
+        passive = (si.dwFlags & STARTF_USESHOWWINDOW) && show != SW_SHOWNORMAL && show != SW_SHOW && show != SW_SHOWDEFAULT && show != SW_SHOWMAXIMIZED;
+        // What the frame adds to the client area, measured while the window is still in its normal state.
+        RECT outer, inner;
+        GetWindowRect(hwnd, &outer);
+        GetClientRect(hwnd, &inner);
+        int frameW = (outer.right - outer.left) - inner.right, frameH = (outer.bottom - outer.top) - inner.bottom;
         if (restore && MonitorFromRect(restore, MONITOR_DEFAULTTONULL)) {
             WINDOWPLACEMENT wp = { sizeof(wp) };
             wp.rcNormalPosition = *restore;
-            wp.showCmd = restoreMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
+            bool maximize = (restoreMaximized || show == SW_SHOWMAXIMIZED) && !passive;
+            wp.showCmd = show == SW_HIDE ? SW_HIDE : minimized ? SW_SHOWMINNOACTIVE : maximize ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
             SetWindowPlacement(hwnd, &wp);
         }
         else {
-            STARTUPINFOW si = { sizeof(si) };
-            GetStartupInfoW(&si);
-            bool asked = (si.dwFlags & STARTF_USESHOWWINDOW) && si.wShowWindow != SW_SHOWNORMAL && si.wShowWindow != SW_SHOW;
-            ShowWindow(hwnd, asked ? SW_SHOWDEFAULT : SW_SHOWNOACTIVATE);
+            bool asked = (si.dwFlags & STARTF_USESHOWWINDOW) && show != SW_SHOWNORMAL && show != SW_SHOW;
+            ShowWindow(hwnd, minimized ? SW_SHOWMINNOACTIVE : asked ? SW_SHOWDEFAULT : SW_SHOWNOACTIVATE);
         }
-        dpi = GetDpiForWindow(hwnd);
+        dpi = winx::windowDpi(hwnd);
         RECT client;
         GetClientRect(hwnd, &client);
-        width = client.right;
-        height = client.bottom;
+        iconic = IsIconic(hwnd) != 0;
+        // Started minimized: the client area is empty until the window is restored, but the tabs need a size to start
+        // their shells (and run --run): the client size of the restored window.
+        width = iconic ? (saved.hasRect ? saved.rect.right - saved.rect.left - frameW : inner.right) : client.right;
+        height = iconic ? (saved.hasRect ? saved.rect.bottom - saved.rect.top - frameH : inner.bottom) : client.bottom;
         DragAcceptFiles(hwnd, TRUE);
-        SetTimer(hwnd, ACTIVATE_TIMER, ACTIVATE_MS, nullptr);
+        if (passive) activated = true;
+        else SetTimer(hwnd, ACTIVATE_TIMER, ACTIVATE_MS, nullptr);
         return true;
     }
 
@@ -367,7 +387,11 @@ private:
     }
     WINDOWPLACEMENT placement = { sizeof(placement) };
     std::atomic<bool> fullscreen{ false };
-    bool activated = false;
+    bool activated = false, passive = false;
+    std::atomic<bool> iconic{ false };
+    HANDLE renderDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    // The foreground window when ccc started (the Window is made at the start of runWindow, before the window is).
+    HWND startForeground = GetForegroundWindow();
     wchar_t highSurrogate = 0;
 
     void post(InputEvent e) {
@@ -381,7 +405,7 @@ private:
         post(e);
     }
 
-    int resizeBorder() const { return GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi); }
+    int resizeBorder() const { return winx::systemMetric(SM_CYSIZEFRAME, dpi) + winx::systemMetric(SM_CXPADDEDBORDER, dpi); }
 
     static int buttonOfHit(WPARAM hit) { return hit == HTMINBUTTON ? 0 : hit == HTMAXBUTTON ? 1 : hit == HTCLOSE ? 2 : -1; }
 
@@ -409,6 +433,13 @@ private:
         Strip s = strip();
         int border = resizeBorder();
         if (!maximized() && p.y < border) return p.x < border ? HTTOPLEFT : p.x >= width - border ? HTTOPRIGHT : HTTOP;
+        // Without the compositor there is no frame outside the client area: the other three edges resize from inside.
+        if (!maximized() && !winx::dwmComposited()) {
+            bool left = p.x < border, right = p.x >= width - border, bottom = p.y >= height - border;
+            if (bottom) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+        }
         if (p.y >= s.height) return HTCLIENT;
         int b = s.button(p.x);
         if (b >= 0) return b == 0 ? HTMINBUTTON : b == 1 ? HTMAXBUTTON : HTCLOSE;
@@ -474,7 +505,9 @@ private:
     }
 
     static void useDarkMenus() {
-        HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        // Undocumented uxtheme ordinals of Windows 10 1809 and later; older versions have other functions there.
+        if (!winx::atLeast(10, 0)) return;
+        HMODULE ux = winx::systemLibrary(L"uxtheme.dll");
         if (!ux) return;
         using SetPreferredAppMode = int(WINAPI*)(int);
         using FlushMenuThemes = void(WINAPI*)();
@@ -724,6 +757,13 @@ private:
         int inset = strip().height;
         switch (msg) {
         case WM_NCCALCSIZE:
+            if (wp && !fullscreen && !winx::dwmComposited()) {
+                // No compositor (XP, Vista/7 without Aero): Windows would paint its frame inside the window, so the
+                // whole window is client area. Maximized, the window reaches past the screen by the frame width.
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+                if (maximized()) InflateRect(&params->rgrc[0], -resizeBorder(), -resizeBorder());
+                return 0;
+            }
             if (wp && !fullscreen) {
                 auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
                 LONG top = params->rgrc[0].top;
@@ -731,6 +771,29 @@ private:
                 params->rgrc[0].top = top + (maximized() ? resizeBorder() : 0);
                 return r;
             }
+            break;
+        // Without the compositor, Windows paints the caption and frame itself on activation, frame repaints and title
+        // or icon changes, over ccc's own tab strip. ccc draws all of it, so none of that painting may happen.
+        case WM_NCPAINT:
+            if (!winx::dwmComposited()) return 0;
+            break;
+        case WM_NCACTIVATE:
+            if (!winx::dwmComposited()) return TRUE;
+            break;
+        case WM_SETTEXT:
+        case WM_SETICON:
+            if (!winx::dwmComposited()) {
+                // DefWindowProc stores the text or icon and paints the caption at once, unless the window is hidden.
+                LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+                SetWindowLongW(hwnd, GWL_STYLE, style & ~WS_VISIBLE);
+                LRESULT r = DefWindowProcW(hwnd, msg, wp, lp);
+                SetWindowLongW(hwnd, GWL_STYLE, style);
+                return r;
+            }
+            break;
+        case 0x031E: // WM_DWMCOMPOSITIONCHANGED (Vista SDK and later only)
+            // Aero turned on or off (Vista, 7): the client area changes with it.
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
             break;
         case WM_NCHITTEST: {
             if (fullscreen) break;
@@ -788,8 +851,11 @@ private:
             else if (y < inset) stripClick(x, y, true);
             return 0;
         case WM_SIZE:
-            width = LOWORD(lp);
-            height = HIWORD(lp);
+            iconic = wp == SIZE_MINIMIZED;
+            if (!iconic) {
+                width = LOWORD(lp);
+                height = HIWORD(lp);
+            }
             requestFrame();
             return 0;
         case WM_DPICHANGED: {
@@ -822,6 +888,8 @@ private:
             KillTimer(hwnd, ACTIVATE_TIMER);
             if (activated) return 0;
             activated = true;
+            // The user went to another window meanwhile: leave the focus there.
+            if (GetForegroundWindow() != startForeground) return 0;
             if (!IsIconic(hwnd) && GetForegroundWindow() != hwnd && !SetForegroundWindow(hwnd)) SetActiveWindow(hwnd);
             return 0;
         case WM_SETCURSOR:
@@ -970,7 +1038,7 @@ private:
             if (fullscreen) { closedPlacement = placement; closedValid = true; }
             else closedValid = GetWindowPlacement(hwnd, &closedPlacement) != FALSE;
             ShowWindow(hwnd, SW_HIDE);
-            if (trayIcon) { NOTIFYICONDATAW n = { sizeof(n) }; n.hWnd = hwnd; n.uID = 1; Shell_NotifyIconW(NIM_DELETE, &n); }
+            if (trayIcon) { NOTIFYICONDATAW n = { notifySize() }; n.hWnd = hwnd; n.uID = 1; Shell_NotifyIconW(NIM_DELETE, &n); }
             PostQuitMessage(0);
             return 0;
         }

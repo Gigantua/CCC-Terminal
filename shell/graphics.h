@@ -297,7 +297,7 @@ private:
         return e;
     }
 
-    static std::filesystem::path utf8Path(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); }
+    static std::filesystem::path utf8Path(const std::string& s) { return ccc::fsPath(s); }
 
     static bool readFile(const Command& c, const std::string& payload, std::string& out) {
         std::string path = base64::decode(payload);

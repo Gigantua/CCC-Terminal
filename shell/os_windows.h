@@ -1,11 +1,5 @@
 #pragma once
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "win_compat.h"
 #include <shellapi.h>
 #include <winioctl.h>
 #include <aclapi.h>
@@ -72,6 +66,16 @@ inline bool stdRedirected() {
 // A launcher start on Windows is a GUI start with no console handles: stdRedirected() is already false there.
 inline bool detachedStart() { return false; }
 
+// Window mode: close the console Windows made for ccc alone (a start from Explorer, a shortcut or Run on Windows
+// before 11 24H2, where the manifest's detached console policy is unknown). A console shared with others, such as
+// the cmd.exe ccc was typed into, stays. Tabs run in processes of their own, with consoles of their own.
+inline void releaseOwnConsole() {
+    DWORD ids[2];
+    if (GetConsoleProcessList(ids, 2) != 1) return;
+    if (HWND w = GetConsoleWindow()) ShowWindow(w, SW_HIDE);
+    FreeConsole();
+}
+
 inline void ignoreConsoleInterrupts() { SetConsoleCtrlHandler([](DWORD t) -> BOOL { return t == CTRL_C_EVENT || t == CTRL_BREAK_EVENT; }, TRUE); }
 
 inline uint32_t decodeByte(unsigned page, unsigned char b) {
@@ -110,7 +114,10 @@ inline std::string cmdMessage(unsigned id) {
     static HMODULE cmd = [] {
         wchar_t dir[MAX_PATH];
         UINT n = GetSystemDirectoryW(dir, MAX_PATH);
-        return LoadLibraryExW((std::wstring(dir, n) + L"\\cmd.exe").c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        std::wstring path = std::wstring(dir, n) + L"\\cmd.exe";
+        // LOAD_LIBRARY_AS_IMAGE_RESOURCE is Windows Vista and later.
+        HMODULE h = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        return h ? h : LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
     }();
     wchar_t* text = nullptr;
     DWORD n = cmd ? FormatMessageW(FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_ALLOCATE_BUFFER, cmd, id, 0,
@@ -134,7 +141,7 @@ inline std::string encodeText(const std::string& utf8, unsigned page) {
 
 inline std::string digitGroupSeparator() {
     wchar_t sep[8];
-    int n = GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STHOUSAND, sep, 8);
+    int n = winx::localeThousandSeparator(sep, 8);
     return n > 1 ? narrow(std::wstring(sep, n - 1)) : ",";
 }
 
@@ -180,8 +187,9 @@ inline bool createReadPipe(Handle& read, Handle& write) {
     static std::atomic<unsigned> serial{ 0 };
     wchar_t name[64];
     swprintf(name, 64, L"\\\\.\\pipe\\ccc.%lu.%u", GetCurrentProcessId(), serial++);
+    // PIPE_REJECT_REMOTE_CLIENTS is Windows Vista and later.
     read = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, PIPE_BYTES, PIPE_BYTES, 0, nullptr);
+                            PIPE_TYPE_BYTE | PIPE_WAIT | (winx::atLeast(6, 0) ? PIPE_REJECT_REMOTE_CLIENTS : 0), 1, PIPE_BYTES, PIPE_BYTES, 0, nullptr);
     if (read == INVALID_HANDLE_VALUE) { read = write = NO_HANDLE; return false; }
     write = CreateFileW(name, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (write == INVALID_HANDLE_VALUE) { CloseHandle(read); read = write = NO_HANDLE; return false; }
@@ -191,6 +199,7 @@ inline bool createReadPipe(Handle& read, Handle& write) {
 struct Process {
     HANDLE handle = nullptr;
     bool operator==(const Process& o) const { return handle == o.handle; }
+    bool operator!=(const Process& o) const { return handle != o.handle; }
 };
 
 struct Spawn {
@@ -205,7 +214,7 @@ struct Spawn {
 class PipeReader {
 public:
     PipeReader(Handle pipe, const Process* writer) : from(pipe), writerExit(writer ? writer->handle : nullptr) { ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
-    ~PipeReader() { if (pending) { CancelIoEx(from, &ov); DWORD n; GetOverlappedResult(from, &ov, &n, TRUE); } CloseHandle(ov.hEvent); }
+    ~PipeReader() { if (pending) { winx::cancelIo(from, &ov); DWORD n; GetOverlappedResult(from, &ov, &n, TRUE); } CloseHandle(ov.hEvent); }
     PipeReader(const PipeReader&) = delete;
     PipeReader& operator=(const PipeReader&) = delete;
     bool start(char* p, size_t capacity) {
@@ -216,10 +225,10 @@ public:
         if (!pending) return 0;
         pending = false;
         if (WaitForSingleObject(ov.hEvent, 0) != WAIT_OBJECT_0) {
-            if (writerGone) CancelIoEx(from, &ov);
+            if (writerGone) winx::cancelIo(from, &ov);
             else if (writerExit) {
                 HANDLE hs[2] = { ov.hEvent, writerExit };
-                if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) { writerGone = true; CancelIoEx(from, &ov); }
+                if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) { writerGone = true; winx::cancelIo(from, &ov); }
             }
         }
         DWORD n = 0;
@@ -259,7 +268,7 @@ inline FileInfo toFileInfo(const WIN32_FIND_DATAW& fd) {
 inline std::vector<FileInfo> listFiles(const std::string& pattern, bool shortNames = false) {
     std::vector<FileInfo> out;
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileExW(wide(pattern).c_str(), shortNames ? FindExInfoStandard : FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    HANDLE h = winx::findFirstFile(wide(pattern).c_str(), &fd, shortNames, true);
     if (h == INVALID_HANDLE_VALUE) return out;
     do out.push_back(toFileInfo(fd));
     while (FindNextFileW(h, &fd));
@@ -269,7 +278,7 @@ inline std::vector<FileInfo> listFiles(const std::string& pattern, bool shortNam
 
 inline bool findFile(const std::string& pattern, FileInfo& found) {
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileExW(wide(pattern).c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    HANDLE h = winx::findFirstFile(wide(pattern).c_str(), &fd, false, false);
     if (h == INVALID_HANDLE_VALUE) return false;
     FindClose(h);
     found = toFileInfo(fd);
@@ -376,7 +385,7 @@ inline std::string defaultComspec() { return "C:\\Windows\\System32\\cmd.exe"; }
 
 inline std::string foldName(const std::string& name) {
     std::wstring s = wide(name), u(s.size(), L'\0');
-    if (!s.empty()) LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, s.data(), (int)s.size(), &u[0], (int)u.size(), nullptr, nullptr, 0);
+    if (!s.empty()) winx::upperInvariant(s.data(), (int)s.size(), &u[0], (int)u.size());
     return narrow(u);
 }
 
@@ -425,11 +434,15 @@ inline std::string fileOwner(const std::string& path) {
 
 inline std::vector<std::pair<std::string, uint64_t>> alternateStreams(const std::string& path) {
     std::vector<std::pair<std::string, uint64_t>> out;
+    // Windows Vista and later; XP lists no streams.
+    static const auto first = winx::proc<HANDLE(WINAPI*)(LPCWSTR, STREAM_INFO_LEVELS, LPVOID, DWORD)>(L"kernel32.dll", "FindFirstStreamW");
+    static const auto next = winx::proc<BOOL(WINAPI*)(HANDLE, LPVOID)>(L"kernel32.dll", "FindNextStreamW");
+    if (!first || !next) return out;
     WIN32_FIND_STREAM_DATA sd;
-    HANDLE h = FindFirstStreamW(wide(path).c_str(), FindStreamInfoStandard, &sd, 0);
+    HANDLE h = first(wide(path).c_str(), FindStreamInfoStandard, &sd, 0);
     if (h == INVALID_HANDLE_VALUE) return out;
     do if (wcscmp(sd.cStreamName, L"::$DATA") != 0) out.push_back({ narrow(sd.cStreamName), (uint64_t)sd.StreamSize.QuadPart });
-    while (FindNextStreamW(h, &sd));
+    while (next(h, &sd));
     FindClose(h);
     return out;
 }
@@ -464,7 +477,7 @@ inline HKEY settingRoot(int scope) { return scope == 0 ? HKEY_LOCAL_MACHINE : HK
 
 inline bool shellSetting(int scope, const char* name, uint32_t& value) {
     DWORD v = 0, size = sizeof(v);
-    if (RegGetValueW(settingRoot(scope), L"Software\\Microsoft\\Command Processor", wide(name).c_str(), RRF_RT_REG_DWORD, nullptr, &v, &size) != ERROR_SUCCESS) return false;
+    if (winx::regGetValue(settingRoot(scope), L"Software\\Microsoft\\Command Processor", wide(name).c_str(), RRF_RT_REG_DWORD, nullptr, &v, &size) != ERROR_SUCCESS) return false;
     value = v;
     return true;
 }
@@ -472,14 +485,14 @@ inline bool shellSetting(int scope, const char* name, uint32_t& value) {
 inline std::string shellSettingText(int scope, const char* name) {
     wchar_t buf[4096];
     DWORD size = sizeof(buf);
-    if (RegGetValueW(settingRoot(scope), L"Software\\Microsoft\\Command Processor", wide(name).c_str(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return "";
+    if (winx::regGetValue(settingRoot(scope), L"Software\\Microsoft\\Command Processor", wide(name).c_str(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return "";
     return narrow(buf);
 }
 
 inline std::string classValue(const std::string& key) {
     wchar_t buf[2048];
     DWORD sz = sizeof(buf);
-    if (RegGetValueW(HKEY_CLASSES_ROOT, wide(key).c_str(), nullptr, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, buf, &sz) != ERROR_SUCCESS) return "";
+    if (winx::regGetValue(HKEY_CLASSES_ROOT, wide(key).c_str(), nullptr, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, buf, &sz) != ERROR_SUCCESS) return "";
     return narrow(buf);
 }
 
@@ -547,14 +560,14 @@ inline bool setLocalNow(const Clock& c) {
 inline std::string shortDate(const Clock& c) {
     SYSTEMTIME t = toSystemTime(c);
     wchar_t buf[64];
-    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &t, nullptr, buf, 64, nullptr);
+    winx::userDate(DATE_SHORTDATE, &t, buf, 64);
     return narrow(buf);
 }
 
 inline std::string shortTime(const Clock& c) {
     SYSTEMTIME t = toSystemTime(c);
     wchar_t buf[64];
-    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &t, nullptr, buf, 64);
+    winx::userTime(TIME_NOSECONDS, &t, buf, 64);
     return narrow(buf);
 }
 
@@ -564,14 +577,14 @@ inline std::string versionLine() {
     auto fn = (RtlGetVersionFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
     if (fn) fn(&v);
     DWORD ubr = 0, sz = sizeof(ubr);
-    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"UBR", RRF_RT_REG_DWORD, nullptr, &ubr, &sz);
+    winx::regGetValue(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"UBR", RRF_RT_REG_DWORD, nullptr, &ubr, &sz);
     return "Microsoft Windows [Version " + std::to_string(v.dwMajorVersion) + "." + std::to_string(v.dwMinorVersion) + "." +
            std::to_string(v.dwBuildNumber) + "." + std::to_string(ubr) + "]";
 }
 
 inline std::string banner() { return versionLine() + "\r\n(c) Microsoft Corporation. All rights reserved.\r\n"; }
 
-inline unsigned highestNumaNode() { ULONG h = 0; GetNumaHighestNodeNumber(&h); return h; }
+inline unsigned highestNumaNode() { return winx::highestNumaNode(); }
 
 inline std::string commandLine() { return narrow(GetCommandLineW()); }
 
@@ -593,6 +606,13 @@ inline std::vector<wchar_t> environmentBlock(const EnvList& env) {
 }
 
 inline bool spawn(const Spawn& s, Process& p, int& error) {
+    // Without attribute lists (Windows XP) the child inherits every inheritable handle in the process, so the copies
+    // made here for one child must not exist while another child starts (the left side of a pipe would keep the right
+    // side's input open): one spawn at a time then.
+    winx::AttributeList attributes(1);
+    static std::mutex alone;
+    std::unique_lock<std::mutex> serial(alone, std::defer_lock);
+    if (!attributes.get()) serial.lock();
     HANDLE in = inheritable(s.in), out = inheritable(s.out), err = s.err == s.out ? out : inheritable(s.err);
     STARTUPINFOEXW si = {};
     si.StartupInfo.cb = sizeof(si);
@@ -604,21 +624,20 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     int count = 0;
     for (HANDLE h : { in, out, err })
         if (h && std::find(list, list + count, h) == list + count) list[count++] = h;
-    SIZE_T attrSize = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
-    std::vector<char> attrBuf(attrSize);
-    si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
-    InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attrSize);
-    UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, count * sizeof(HANDLE), nullptr, nullptr);
+    // The child inherits only these handles.
+    DWORD flags = CREATE_UNICODE_ENVIRONMENT | (s.noConsole ? DETACHED_PROCESS : s.hidden ? CREATE_NO_WINDOW : 0);
+    if (attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, count * sizeof(HANDLE))) {
+        si.lpAttributeList = attributes.get();
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
+    else si.StartupInfo.cb = sizeof(si.StartupInfo);
     PROCESS_INFORMATION pi = {};
     std::wstring wcmd = wide(s.cmdline), wexe = wide(s.exe), wdir = wide(s.dir);
     std::vector<wchar_t> block;
     if (s.env) block = environmentBlock(*s.env);
-    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | (s.noConsole ? DETACHED_PROCESS : s.hidden ? CREATE_NO_WINDOW : 0);
     BOOL ok = CreateProcessW(wexe.c_str(), &wcmd[0], nullptr, nullptr, TRUE, flags, block.empty() ? nullptr : block.data(),
                              s.dir.empty() ? nullptr : wdir.c_str(), &si.StartupInfo, &pi);
     error = (int)GetLastError();
-    DeleteProcThreadAttributeList(si.lpAttributeList);
     for (int k = 0; k < count; ++k) CloseHandle(list[k]);
     if (!ok) return false;
     CloseHandle(pi.hThread);
@@ -647,13 +666,13 @@ inline bool readSharedMemory(const std::string& name, size_t offset, size_t size
     const char* view = static_cast<const char*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
     MEMORY_BASIC_INFORMATION info = {};
     bool ok = view && VirtualQuery(view, &info, sizeof info) && offset <= info.RegionSize;
-    if (ok) out.assign(view + offset, size ? (std::min)(size, info.RegionSize - offset) : info.RegionSize - offset);
+    if (ok) out.assign(view + offset, size ? (std::min)(size, (size_t)(info.RegionSize - offset)) : info.RegionSize - offset);
     if (view) UnmapViewOfFile(view);
     CloseHandle(map);
     return ok;
 }
 
-inline Process openProcess(unsigned long pid) { return { OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid) }; }
+inline Process openProcess(unsigned long pid) { return { winx::openProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, (DWORD)pid) }; }
 
 inline void closeProcess(Process& p) {
     if (p.handle) CloseHandle(p.handle);
@@ -681,26 +700,22 @@ inline bool launch(const Launch& l, int& exitCode) {
     si.StartupInfo.wShowWindow = (WORD)showCommand(l.show);
     std::wstring wt = wide(l.title);
     if (!l.title.empty()) si.StartupInfo.lpTitle = &wt[0];
-    std::vector<char> attrBuf;
     USHORT nodeValue = (USHORT)(l.node < 0 ? 0 : l.node);
     DWORD flags = priorityClass(l.priority) | (l.detached ? DETACHED_PROCESS : l.newConsole ? CREATE_NEW_CONSOLE : 0) | (l.affinity ? CREATE_SUSPENDED : 0) |
                   CREATE_UNICODE_ENVIRONMENT;
-    if (l.node >= 0) {
-        SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-        attrBuf.resize(size);
-        si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
-        InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
-        UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PREFERRED_NODE, &nodeValue, sizeof(nodeValue), nullptr, nullptr);
+    // A preferred NUMA node needs an attribute list (Windows 7); without one the node is ignored.
+    winx::AttributeList attributes(1);
+    if (l.node >= 0 && attributes.set(0x00020004 /* PROC_THREAD_ATTRIBUTE_PREFERRED_NODE */, &nodeValue, sizeof(nodeValue))) {
+        si.lpAttributeList = attributes.get();
         flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
+    else si.StartupInfo.cb = sizeof(si.StartupInfo);
     PROCESS_INFORMATION pi = {};
     std::wstring cmdline = wide(l.cmdline), wd = wide(l.dir);
     std::vector<wchar_t> block;
     if (l.env) block = environmentBlock(*l.env);
     BOOL ok = CreateProcessW(wide(l.exe).c_str(), &cmdline[0], nullptr, nullptr, FALSE, flags, block.empty() ? nullptr : block.data(),
                              l.dir.empty() ? nullptr : wd.c_str(), &si.StartupInfo, &pi);
-    if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList);
     if (!ok) return false;
     if (l.affinity) { SetProcessAffinityMask(pi.hProcess, (DWORD_PTR)l.affinity); ResumeThread(pi.hThread); }
     CloseHandle(pi.hThread);
@@ -748,11 +763,11 @@ inline void cancelStdinRead() {}
 
 inline int readKey(unsigned long timeoutMs) {
     if (timeoutMs == WAIT_FOREVER) return _getch();
-    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    ULONGLONG deadline = winx::tickCount64() + timeoutMs;
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     for (;;) {
         if (_kbhit()) return _getch();
-        ULONGLONG now = GetTickCount64();
+        ULONGLONG now = winx::tickCount64();
         if (now >= deadline || WaitForSingleObject(in, (DWORD)(deadline - now)) != WAIT_OBJECT_0) return KEY_TIMEOUT;
         INPUT_RECORD r;
         DWORD n;

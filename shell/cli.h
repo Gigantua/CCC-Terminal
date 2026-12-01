@@ -80,10 +80,10 @@ inline int cliMain() {
         if (s == 'D') noAutoRun = true;
         if (s == 'U') sh.setUnicodeOutput(true);
         if (s == 'A') sh.setUnicodeOutput(false);
-        if (rest.starts_with("T:")) color = (int)strtol(rest.substr(2).c_str(), nullptr, 16);
-        if (rest.starts_with("V:ON")) sh.delayed = true;
-        if (rest.starts_with("V:OFF")) sh.delayed = false;
-        if (rest.starts_with("E:OFF")) sh.extensions = false;
+        if (ccc::startsWith(rest, "T:")) color = (int)strtol(rest.substr(2).c_str(), nullptr, 16);
+        if (ccc::startsWith(rest, "V:ON")) sh.delayed = true;
+        if (ccc::startsWith(rest, "V:OFF")) sh.delayed = false;
+        if (ccc::startsWith(rest, "E:OFF")) sh.extensions = false;
         while (i < cl.size() && cl[i] != ' ' && cl[i] != '\t') ++i;
     }
     command = trim(command);
