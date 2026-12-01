@@ -58,6 +58,21 @@ The program is one translation unit (`src/main.cpp`).
 MSBuild ccc.vcxproj /p:Configuration=Release /p:Platform=x64
 ```
 
+**Windows 95 to 11, 32-bit.** One exe for every 32-bit Windows from Windows 95 on, for a 486 or newer. It needs the
+Visual Studio 2017 XP toolset (`v141_xp`). Newer Windows functions are looked up at run time (`shell/win_compat.h`), and
+`shell/thunks9x.h` stands in for the C runtime's kernel32 imports that Windows 95 lacks.
+
+```
+MSBuild ccc.vcxproj /p:Configuration=Release /p:Platform=Win32   # bin\xp\ccc.exe and unicows.dll
+```
+
+The first build runs `tools\fetch_unicows.ps1`, which downloads two files into `obj\unicows` and checks their SHA-256:
+[libunicows](https://libunicows.sourceforge.net) 1.1.2 (MIT license), the import library that sends Unicode (W) calls
+to `unicows.dll` on Windows 95, 98 and Me and straight to Windows on NT; and `unicows.dll`, Microsoft's redistributable
+Layer for Unicode 1.1.3790.0. Microsoft no longer hosts it, so it comes from the Internet Archive's copy of Microsoft's
+download. `unicows.dll` goes next to `ccc.exe`; Windows NT, 2000 and later do not load it. A post-build step
+(`tools\pe_os4.ps1`) marks the exe for Windows 4.0, which the linker does not allow.
+
 **Linux.** g++ 13 or clang, plus `libvulkan-dev libx11-dev libfreetype-dev libfontconfig-dev glslang-tools xxd`.
 
 ```
