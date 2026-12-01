@@ -276,17 +276,22 @@ public:
         winx::dwmSetAttribute(hwnd, winx::DWM_TRANSITIONS_FORCEDISABLED, &still, sizeof(still));
         useDarkMenus();
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        STARTUPINFOW si = { sizeof(si) };
+        GetStartupInfoW(&si);
+        WORD show = (si.dwFlags & STARTF_USESHOWWINDOW) ? si.wShowWindow : (WORD)SW_SHOWNORMAL;
+        bool minimized = show == SW_SHOWMINNOACTIVE || show == SW_SHOWMINIMIZED || show == SW_MINIMIZE || show == SW_FORCEMINIMIZE;
+        // A launcher that asked for no activation (or a minimized window) gets just that: the window never takes the
+        // focus, neither now nor after the first frame.
+        passive = minimized || show == SW_SHOWNOACTIVATE || show == SW_SHOWNA;
         if (restore && MonitorFromRect(restore, MONITOR_DEFAULTTONULL)) {
             WINDOWPLACEMENT wp = { sizeof(wp) };
             wp.rcNormalPosition = *restore;
-            wp.showCmd = restoreMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
+            wp.showCmd = minimized ? SW_SHOWMINNOACTIVE : restoreMaximized && !passive ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
             SetWindowPlacement(hwnd, &wp);
         }
         else {
-            STARTUPINFOW si = { sizeof(si) };
-            GetStartupInfoW(&si);
-            bool asked = (si.dwFlags & STARTF_USESHOWWINDOW) && si.wShowWindow != SW_SHOWNORMAL && si.wShowWindow != SW_SHOW;
-            ShowWindow(hwnd, asked ? SW_SHOWDEFAULT : SW_SHOWNOACTIVATE);
+            bool asked = (si.dwFlags & STARTF_USESHOWWINDOW) && show != SW_SHOWNORMAL && show != SW_SHOW;
+            ShowWindow(hwnd, minimized ? SW_SHOWMINNOACTIVE : asked && !passive ? SW_SHOWDEFAULT : SW_SHOWNOACTIVATE);
         }
         dpi = winx::windowDpi(hwnd);
         RECT client;
@@ -294,7 +299,8 @@ public:
         width = client.right;
         height = client.bottom;
         DragAcceptFiles(hwnd, TRUE);
-        SetTimer(hwnd, ACTIVATE_TIMER, ACTIVATE_MS, nullptr);
+        if (passive) activated = true;
+        else SetTimer(hwnd, ACTIVATE_TIMER, ACTIVATE_MS, nullptr);
         return true;
     }
 
@@ -362,7 +368,7 @@ private:
     }
     WINDOWPLACEMENT placement = { sizeof(placement) };
     std::atomic<bool> fullscreen{ false };
-    bool activated = false;
+    bool activated = false, passive = false;
     wchar_t highSurrogate = 0;
 
     void post(InputEvent e) {
