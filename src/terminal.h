@@ -130,7 +130,13 @@ public:
         host.rows = rows;
         if (consoleLive()) {
             host.srv.resize(cols, rows);
-            if (host.con.view.follow) { host.srv.render(frame); drawSearchBox(); drawClipboardQuestion(); return; }
+            if (host.con.view.follow) {
+                host.srv.render(frame);
+                if (!host.srv.altScreen()) host.con.liveThumb(frame, frame.cols, frame.rows);
+                drawSearchBox();
+                drawClipboardQuestion();
+                return;
+            }
             host.con.setScreenTail(host.srv.screenText());
         }
         else {
