@@ -45,19 +45,15 @@ public:
     bool started() const { return device.server != nullptr; }
 
     bool launch(const std::wstring& exe, std::wstring& cmdline, PROCESS_INFORMATION& pi, DWORD& error) {
-        SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-        std::vector<char> list(size);
+        winx::AttributeList attributes(1);
         STARTUPINFOEXW si = {};
         si.StartupInfo.cb = sizeof(si);
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(list.data());
-        InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
         condrv::PseudoConsole* handle = &pseudo;
-        UpdateProcThreadAttribute(si.lpAttributeList, 0, condrv::PROC_THREAD_ATTRIBUTE_CONSOLE, handle, sizeof(handle), nullptr, nullptr);
+        if (!attributes.set(condrv::PROC_THREAD_ATTRIBUTE_CONSOLE, handle, sizeof(handle))) { error = ERROR_NOT_SUPPORTED; return false; }
+        si.lpAttributeList = attributes.get();
         BOOL ok = CreateProcessW(exe.c_str(), cmdline.data(), nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &si.StartupInfo, &pi);
         error = ok ? 0 : GetLastError();
-        DeleteProcThreadAttributeList(si.lpAttributeList);
         return ok != FALSE;
     }
 
@@ -120,7 +116,7 @@ public:
         if (!live) return false;
         Emulator& e = active->emu;
         if (e.sync) {
-            ULONGLONG now = GetTickCount64();
+            ULONGLONG now = winx::tickCount64();
             if (!syncHeld) { syncHeld = true; syncSince = now; }
             if (now - syncSince < 250) return false;
         }
@@ -482,7 +478,7 @@ private:
 
     static void endTask(DWORD pid, DWORD event) {
         using Control = LONG(WINAPI*)(int, void*, DWORD);
-        static Control control = reinterpret_cast<Control>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "ConsoleControl"));
+        static Control control = winx::proc<Control>(L"user32.dll", "ConsoleControl");
         if (!control) return;
         struct { HANDLE pid; HWND hwnd; ULONG event, flags; } task = { ULongToHandle(pid), nullptr, event,
                                                                            event == CTRL_C_EVENT ? 1u : event == CTRL_BREAK_EVENT ? 2u : 4u };

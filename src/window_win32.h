@@ -1,15 +1,8 @@
 #pragma once
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "../shell/win_compat.h"
 #include <delayimp.h>
 #include <windowsx.h>
 #include <shellapi.h>
-#include <dwmapi.h>
 #include <shobjidl.h>
 #include "vulkan_api.h"
 #include <mutex>
@@ -30,7 +23,6 @@
 #include <thread>
 #include "strip.h"
 
-#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "ole32.lib")
 
 class Window {
@@ -68,7 +60,7 @@ public:
     static void adoptLoginEnvironment(bool) {}
 
     // Paces a swapchain that does not wait for the display itself (MAILBOX) to the desktop's refresh.
-    static void waitForCompositor() { DwmFlush(); }
+    static void waitForCompositor() { winx::dwmFlush(); }
 
     static std::vector<const char*> surfaceExtensions() { return { VK_KHR_WIN32_SURFACE_EXTENSION_NAME }; }
 
@@ -161,7 +153,7 @@ public:
             auto* s = reinterpret_cast<Search*>(lp);
             RECT r;
             BOOL cloaked = FALSE;
-            DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+            winx::dwmGetAttribute(w, winx::DWM_CLOAKED, &cloaked, sizeof(cloaked));
             if (!IsWindowVisible(w) || IsIconic(w) || cloaked || (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT) || !GetWindowRect(w, &r) || !PtInRect(&r, s->at))
                 return TRUE;
             wchar_t cls[8] = {};
@@ -184,18 +176,21 @@ public:
     void progress(int state, int value) { PostMessageW(hwnd, WM_PROGRESS, (WPARAM)state, (LPARAM)value); }
 
     void notify(const std::string& title, const std::string& body) {
-        NOTIFYICONDATAW n = { sizeof(n) };
+        NOTIFYICONDATAW n = { notifySize() };
         n.hWnd = hwnd;
         n.uID = 1;
         n.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
         n.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
-        n.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        n.dwInfoFlags = NIIF_INFO | (winx::atLeast(6, 1) ? NIIF_RESPECT_QUIET_TIME : 0);
         wcsncpy_s(n.szTip, L"ccc", _TRUNCATE);
         wcsncpy_s(n.szInfoTitle, ccc::W(title.empty() ? std::string("ccc") : title).c_str(), _TRUNCATE);
         wcsncpy_s(n.szInfo, ccc::W(body.empty() ? title : body).c_str(), _TRUNCATE);
         if (!trayIcon) trayIcon = Shell_NotifyIconW(NIM_ADD, &n) != FALSE;
         else Shell_NotifyIconW(NIM_MODIFY, &n);
     }
+
+    // Windows XP takes the notification icon data only up to its balloon fields.
+    static DWORD notifySize() { return winx::atLeast(6, 0) ? (DWORD)sizeof(NOTIFYICONDATAW) : (DWORD)NOTIFYICONDATAW_V3_SIZE; }
 
     void setClipboard(const std::string& text) { clipboard::set(hwnd, text); }
 
@@ -211,8 +206,8 @@ public:
     bool closedValid = false;
 
     static unsigned systemDpi() {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        return GetDpiForSystem();
+        winx::becomeDpiAware();
+        return winx::systemDpi();
     }
 
     void alert(const std::string& text) { MessageBoxW(hwnd, ccc::W(text).c_str(), L"ccc", MB_ICONERROR); }
@@ -221,9 +216,9 @@ public:
     // ended within the limit.
     bool finish(std::thread& render, std::future<void>&, std::chrono::milliseconds limit) {
         HANDLE h = render.native_handle();
-        ULONGLONG end = GetTickCount64() + (ULONGLONG)limit.count();
+        ULONGLONG end = winx::tickCount64() + (ULONGLONG)limit.count();
         for (;;) {
-            ULONGLONG now = GetTickCount64();
+            ULONGLONG now = winx::tickCount64();
             DWORD r = MsgWaitForMultipleObjects(1, &h, FALSE, now < end ? (DWORD)(end - now) : 0, QS_ALLINPUT);
             if (r == WAIT_OBJECT_0) break;
             if (r != WAIT_OBJECT_0 + 1) {
@@ -269,16 +264,16 @@ public:
         RegisterClassExW(&wc);
         DWORD style = WS_OVERLAPPEDWINDOW;
         RECT r = { 0, 0, clientW, clientH };
-        AdjustWindowRectExForDpi(&r, style, FALSE, 0, GetDpiForSystem());
+        winx::adjustWindowRect(&r, style, 0, winx::systemDpi());
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"ccc", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
                                nullptr, nullptr, instance, this);
         if (!hwnd) return false;
         BOOL dark = TRUE;
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        winx::dwmSetAttribute(hwnd, winx::DWM_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         // No zoom-and-fade on opening: the first frame is ready at once, and the animation would show it small and faint
         // for ~200 ms. Windows with animations turned off open the same way.
         BOOL still = TRUE;
-        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &still, sizeof(still));
+        winx::dwmSetAttribute(hwnd, winx::DWM_TRANSITIONS_FORCEDISABLED, &still, sizeof(still));
         useDarkMenus();
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         if (restore && MonitorFromRect(restore, MONITOR_DEFAULTTONULL)) {
@@ -293,7 +288,7 @@ public:
             bool asked = (si.dwFlags & STARTF_USESHOWWINDOW) && si.wShowWindow != SW_SHOWNORMAL && si.wShowWindow != SW_SHOW;
             ShowWindow(hwnd, asked ? SW_SHOWDEFAULT : SW_SHOWNOACTIVATE);
         }
-        dpi = GetDpiForWindow(hwnd);
+        dpi = winx::windowDpi(hwnd);
         RECT client;
         GetClientRect(hwnd, &client);
         width = client.right;
@@ -381,7 +376,7 @@ private:
         post(e);
     }
 
-    int resizeBorder() const { return GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi); }
+    int resizeBorder() const { return winx::systemMetric(SM_CYSIZEFRAME, dpi) + winx::systemMetric(SM_CXPADDEDBORDER, dpi); }
 
     static int buttonOfHit(WPARAM hit) { return hit == HTMINBUTTON ? 0 : hit == HTMAXBUTTON ? 1 : hit == HTCLOSE ? 2 : -1; }
 
@@ -474,7 +469,9 @@ private:
     }
 
     static void useDarkMenus() {
-        HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        // Undocumented uxtheme ordinals of Windows 10 1809 and later; older versions have other functions there.
+        if (!winx::atLeast(10, 0)) return;
+        HMODULE ux = winx::systemLibrary(L"uxtheme.dll");
         if (!ux) return;
         using SetPreferredAppMode = int(WINAPI*)(int);
         using FlushMenuThemes = void(WINAPI*)();
@@ -970,7 +967,7 @@ private:
             if (fullscreen) { closedPlacement = placement; closedValid = true; }
             else closedValid = GetWindowPlacement(hwnd, &closedPlacement) != FALSE;
             ShowWindow(hwnd, SW_HIDE);
-            if (trayIcon) { NOTIFYICONDATAW n = { sizeof(n) }; n.hWnd = hwnd; n.uID = 1; Shell_NotifyIconW(NIM_DELETE, &n); }
+            if (trayIcon) { NOTIFYICONDATAW n = { notifySize() }; n.hWnd = hwnd; n.uID = 1; Shell_NotifyIconW(NIM_DELETE, &n); }
             PostQuitMessage(0);
             return 0;
         }

@@ -49,13 +49,7 @@ inline void waitForChange(bool blinking, unsigned limitMs = NO_LIMIT) {
 
 // CCC_TRACE=1: startup milestones on stderr (or the file CCC_TRACE names), in ms since the process was created.
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "../shell/win_compat.h"
 #endif
 #include <cstdio>
 #include <cstdlib>
@@ -68,8 +62,10 @@ inline void waitForChange(bool blinking, unsigned limitMs = NO_LIMIT) {
 // Milliseconds on a clock shared by all processes: FILETIME on Windows, CLOCK_BOOTTIME elsewhere.
 inline double clockMs() {
 #ifdef _WIN32
+    // The precise clock is Windows 8 and later; the plain one ticks in steps of about 15 ms.
+    static const auto precise = winx::proc<void(WINAPI*)(FILETIME*)>(L"kernel32.dll", "GetSystemTimePreciseAsFileTime");
     FILETIME now;
-    GetSystemTimePreciseAsFileTime(&now);
+    (precise ? precise : GetSystemTimeAsFileTime)(&now);
     return (double)((unsigned long long)now.dwHighDateTime << 32 | now.dwLowDateTime) / 10000.0;
 #else
     timespec ts;

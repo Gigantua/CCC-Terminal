@@ -26,8 +26,8 @@ inline std::string wslRoot() {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Lxss", 0, KEY_READ, &lxss)) return root;
     wchar_t id[64] = {}, name[256] = {};
     DWORD idBytes = sizeof(id) - sizeof(wchar_t), nameBytes = sizeof(name) - sizeof(wchar_t);
-    if (!RegGetValueW(lxss, nullptr, L"DefaultDistribution", RRF_RT_REG_SZ, nullptr, id, &idBytes) &&
-        !RegGetValueW(lxss, id, L"DistributionName", RRF_RT_REG_SZ, nullptr, name, &nameBytes))
+    if (!winx::regGetValue(lxss, nullptr, L"DefaultDistribution", RRF_RT_REG_SZ, nullptr, id, &idBytes) &&
+        !winx::regGetValue(lxss, id, L"DistributionName", RRF_RT_REG_SZ, nullptr, name, &nameBytes))
         root = "\\\\wsl.localhost\\" + ccc::U(name);
     RegCloseKey(lxss);
     return root;

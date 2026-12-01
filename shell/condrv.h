@@ -1,13 +1,6 @@
 #pragma once
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "win_compat.h"
 #include <winternl.h>
-#pragma comment(lib, "ntdll.lib")
 
 namespace condrv {
 
@@ -90,12 +83,17 @@ constexpr DWORD READ_IO = control(1, 2), COMPLETE_IO = control(2, 3), READ_INPUT
 constexpr DWORD PROC_THREAD_ATTRIBUTE_CONSOLE = 0x00020016;
 
 inline NTSTATUS openDevice(HANDLE& h, const wchar_t* name, ACCESS_MASK access, HANDLE root, ULONG options) {
+    // Looked up at run time: ConDrv is Windows 8 and later, and older SDKs have no ntdll.lib.
+    static const auto open = winx::proc<NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG, ULONG)>(L"ntdll.dll", "NtOpenFile");
+    if (!open) return NOT_IMPLEMENTED;
     UNICODE_STRING n;
-    RtlInitUnicodeString(&n, name);
+    n.Buffer = const_cast<PWSTR>(name);
+    n.Length = (USHORT)(wcslen(name) * sizeof(wchar_t));
+    n.MaximumLength = (USHORT)(n.Length + sizeof(wchar_t));
     OBJECT_ATTRIBUTES oa;
     InitializeObjectAttributes(&oa, &n, OBJ_CASE_INSENSITIVE, root, nullptr);
     IO_STATUS_BLOCK io;
-    return NtOpenFile(&h, access, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, options);
+    return open(&h, access, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, options);
 }
 
 class Device {

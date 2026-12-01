@@ -10,13 +10,7 @@
 #include <string>
 #include <vector>
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "../shell/win_compat.h"
 #else
 #include <dlfcn.h>
 #endif
@@ -73,7 +67,8 @@ private:
         VulkanLibrary l;
         l.path = file;
 #ifdef _WIN32
-        HMODULE h = LoadLibraryExW(std::filesystem::path(file).wstring().c_str(), nullptr, 0);
+        // CCC_FORCE_XP_PATHS: no Vulkan, as on Windows XP.
+        HMODULE h = winx::forceXp() ? nullptr : LoadLibraryExW(std::filesystem::path(file).wstring().c_str(), nullptr, 0);
         auto sym = [&](const char* name) { return h ? reinterpret_cast<void*>(GetProcAddress(h, name)) : nullptr; };
 #else
         void* h = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);
