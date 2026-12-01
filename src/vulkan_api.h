@@ -73,7 +73,9 @@ private:
         VulkanLibrary l;
         l.path = file;
 #ifdef _WIN32
-        HMODULE h = LoadLibraryExW(std::filesystem::path(file).wstring().c_str(), nullptr, 0);
+        // From System32 only: a vulkan-1.dll in the current folder or on PATH would otherwise be loaded, on a PC
+        // without a Vulkan runtime too.
+        HMODULE h = LoadLibraryExW(std::filesystem::path(file).wstring().c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         auto sym = [&](const char* name) { return h ? reinterpret_cast<void*>(GetProcAddress(h, name)) : nullptr; };
 #else
         void* h = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);

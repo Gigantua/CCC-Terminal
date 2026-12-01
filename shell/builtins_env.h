@@ -114,6 +114,12 @@ inline int Shell::assocLike(const std::string& args, Ctx& c, bool ftype) {
     size_t eq = a.find('=');
     if (eq != std::string::npos) {
         std::string name = trim(a.substr(0, eq)), value = trim(a.substr(eq + 1));
+        // The name becomes a registry key under Software\Classes: an empty one or one with a separator would name
+        // another key ("assoc =" would be Software\Classes itself).
+        if (name.empty() || name.find_first_of("\\/") != std::string::npos) {
+            c.err.line(message(Msg::SyntaxIncorrect));
+            return 1;
+        }
         if (!os::setClassValue(keyOf(name), value.empty() ? nullptr : &value)) return fail(c);
         if (!value.empty()) c.out.line(name + "=" + value);
         return 0;
