@@ -57,6 +57,9 @@ public:
 
     bool maximized() const { return IsZoomed(hwnd) != 0; }
 
+    // Minimized: width and height keep the restored size, so the tabs keep their layout; nothing is drawn.
+    bool minimized() const { return iconic; }
+
     static void adoptLoginEnvironment(bool) {}
 
     // Paces a swapchain that does not wait for the display itself (MAILBOX) to the desktop's refresh.
@@ -297,8 +300,11 @@ public:
         dpi = winx::windowDpi(hwnd);
         RECT client;
         GetClientRect(hwnd, &client);
-        width = client.right;
-        height = client.bottom;
+        iconic = IsIconic(hwnd) != 0;
+        // Started minimized: the client area is empty until the window is restored, but the tabs need a size to start
+        // their shells (and run --run). Use the size it was made for; the first restore corrects it.
+        width = iconic ? (saved.hasRect ? saved.rect.right - saved.rect.left : clientW) : client.right;
+        height = iconic ? (saved.hasRect ? saved.rect.bottom - saved.rect.top : clientH) : client.bottom;
         DragAcceptFiles(hwnd, TRUE);
         if (passive) activated = true;
         else SetTimer(hwnd, ACTIVATE_TIMER, ACTIVATE_MS, nullptr);
@@ -370,6 +376,7 @@ private:
     WINDOWPLACEMENT placement = { sizeof(placement) };
     std::atomic<bool> fullscreen{ false };
     bool activated = false, passive = false;
+    std::atomic<bool> iconic{ false };
     // The foreground window when ccc started (the Window is made at the start of runWindow, before the window is).
     HWND startForeground = GetForegroundWindow();
     wchar_t highSurrogate = 0;
@@ -794,8 +801,11 @@ private:
             else if (y < inset) stripClick(x, y, true);
             return 0;
         case WM_SIZE:
-            width = LOWORD(lp);
-            height = HIWORD(lp);
+            iconic = wp == SIZE_MINIMIZED;
+            if (!iconic) {
+                width = LOWORD(lp);
+                height = HIWORD(lp);
+            }
             requestFrame();
             return 0;
         case WM_DPICHANGED: {

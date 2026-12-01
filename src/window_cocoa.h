@@ -155,6 +155,7 @@ public:
     StripHover stripHover() const { return { hoverTab.load(), hoverClose.load(), hoverPlus.load(), ownDrop >= 0 ? ownDrop.load() : dropSlot.get(), liftedTab.load() }; }
 
     bool maximized() const { return zoomed; }
+    bool minimized() const { return false; }
 
     static unsigned systemDpi() { return 96; }
 

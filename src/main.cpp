@@ -252,7 +252,7 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         std::string title = tab->title();
         if (title != shownTitle) { win.setTitle(title); shownTitle = title; }
         const screen::View& view = tab->shown;
-        if (!view.frame.cols) continue;
+        if (!view.frame.cols || win.minimized()) continue;
         win.setPointer(pointerNamed(view.frame.pointer));
         gpu.resize(w, h);
         gpu.beginFrame();
