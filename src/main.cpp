@@ -53,6 +53,7 @@ static void applyFont(const FontChoice& font, GlyphCache& glyphs, FontSetter& se
     renderer.waitIdle();
     if (!setter.set(glyphs, font, dpi)) return;
     glyphs.attach(renderer.atlas(), (uint32_t)(Renderer::ATLAS_BYTES / ((size_t)glyphs.tileTexels() * 4)));
+    renderer.invalidate();
     const FontMetrics& m = glyphs.metrics();
     int barWidth = Strip::scaled(12, dpi);
     win.cellW = m.cellW;
@@ -155,10 +156,32 @@ private:
     std::atomic<bool> waiting{ false };
 };
 
+constexpr std::chrono::milliseconds QUIT_WAIT{ 3000 };
+
+static bool joinWithin(std::thread& t, std::future<void>& done) {
+    if (done.wait_for(QUIT_WAIT) != std::future_status::ready) {
+        t.detach();
+        return false;
+    }
+    t.join();
+    return true;
+}
+
+// Ends the process without running destructors or DLL detach: a detached thread may still be inside the driver, holding
+// the loader lock or using the window it was given. Everything worth keeping is saved by then; the system frees the rest.
+[[noreturn]] static void quitNow(int code) {
+    trace("a thread is stuck in the GPU driver: ending the process");
+    fflush(nullptr);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+#endif
+    _exit(code);
+}
+
 // Starts before the window: the glyph cache and the font take ~10 ms, done while the window and the tabs come up. go
 // says whether the window and the shell started.
 static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& current, Handover& handover, std::shared_future<bool> go, Session& session, InputQueue& inputs, const Options& opt, FontChoice& font, const std::atomic<bool>& quit, int& exitCode) {
-    constexpr unsigned RECOVER_MS = 500;
+    constexpr unsigned RECOVER_MS = 500, RETRY_MS = 2000;
     GlyphCache glyphs;
     FontSetter setter;
     bool ready = glyphs.init();
@@ -171,14 +194,39 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
     int shownProgress = 0;
     // The CPU renderer, kept until the GPU has drawn its first frame, so the window never goes blank in between.
     std::unique_ptr<Renderer> retired;
+    // A GPU that could not be built again after a reset: the CPU draws while it is retried every few seconds.
+    std::unique_ptr<Renderer> lostGpu;
+    double retryAt = 0;
     while (!quit) {
-        waitForChange(blinking, (std::min)(tabs.expireParked(), current->lost() ? RECOVER_MS : NO_LIMIT));
+        waitForChange(blinking, (std::min)(tabs.expireParked(), current->lost() ? RECOVER_MS : lostGpu ? RETRY_MS : NO_LIMIT));
         if (quit) break;
         if (std::unique_ptr<Renderer> next = handover.take()) {
             if (appliedDpi) glyphs.moveAtlas(next->atlas());
             retired = std::move(current);
             current = std::move(next);
             trace("handover to the GPU");
+        }
+        // A GPU driver reset kills every Vulkan object: build them again and refill the glyph atlas. While the driver is
+        // gone (an update, a removed GPU) the CPU draws, so the window does not freeze.
+        if (current->lost()) {
+            appliedDpi = 0;
+            if (!current->recover()) {
+                trace("gpu lost: the CPU draws");
+                lostGpu = std::move(current);
+                retired.reset();
+                current = std::make_unique<CpuRenderer>(Window::showPixels, &win);
+                win.resumePixels();
+                retryAt = secondsNow() + RETRY_MS / 1000.0;
+            }
+        }
+        if (lostGpu && secondsNow() >= retryAt) {
+            if (lostGpu->recover()) {
+                trace("gpu back");
+                retired = std::move(current);
+                current = std::move(lostGpu);
+                appliedDpi = 0;
+            }
+            else retryAt = secondsNow() + RETRY_MS / 1000.0;
         }
         Renderer& gpu = *current;
         for (const TabHandoff& h : inputs.takeHandoffs()) tabs.adopt(h, h.index);
@@ -188,11 +236,6 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         tabs.reap(exitCode);
         if (tabs.list.empty()) { win.tabCount = 0; win.requestClose(); break; }
         session.save(tabs.folders(), tabs.active);
-        // A GPU driver reset kills every Vulkan object: build them again (retrying while the driver comes back) and refill the glyph atlas.
-        if (gpu.lost()) {
-            if (!gpu.recover()) continue;
-            appliedDpi = 0;
-        }
         unsigned dpi = win.dpi;
         if (dpi != appliedDpi) { appliedDpi = dpi; fontDirty = true; }
         if (fontDirty) applyFont(font, glyphs, setter, gpu, tabs, win, dpi);
@@ -233,6 +276,7 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         if (!build()) {
             gpu.waitIdle();
             glyphs.reset();
+            gpu.invalidate();
             build();
         }
         GpuConstants k = stripConstants(screen::constants(view, glyphs.metrics(), w, termH, win.scrollbarWidth, blinkOn), strip, view, win, dpi, (int)tabs.list.size());
@@ -246,7 +290,7 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
             win.activate();
             handover.shown();
         }
-        if (retired && !gpu.lost()) {
+        if (retired && gpu.presented() && !gpu.lost()) {
             win.stopPixels();
             retired.reset();
         }
@@ -290,14 +334,27 @@ static int runWindow(const Options& opt) {
     int exitCode = 0;
     Tabs tabs;
     Session session;
-    std::thread render(renderLoop, std::ref(win), std::ref(tabs), std::ref(renderer), std::ref(handover), go, std::ref(session), std::ref(inputs), std::cref(opt), std::ref(font), std::cref(quit), std::ref(exitCode));
+    // Each thread says when it ends, so quitting can stop waiting for one stuck in a driver call.
+    std::promise<void> renderEnded, gpuEnded;
+    std::future<void> renderDone = renderEnded.get_future(), gpuDone = gpuEnded.get_future();
+    std::thread render([&] {
+        renderLoop(win, tabs, renderer, handover, go, session, inputs, opt, font, quit, exitCode);
+        renderEnded.set_value_at_thread_exit();
+    });
     std::filesystem::path settingsFile = WindowSettings::path();
     std::filesystem::path pipelineCache = settingsFile.empty() ? settingsFile : settingsFile.parent_path() / "pipeline.bin";
+    // CCC_GPU=0 keeps the CPU renderer: for broken drivers, and to test it.
+    const char* gpuWanted = getenv("CCC_GPU");
+    bool useGpu = !gpuWanted || strcmp(gpuWanted, "0") != 0;
     std::thread gpuStart([&] {
+        struct Ended {
+            std::promise<void>& p;
+            ~Ended() { p.set_value_at_thread_exit(); }
+        } ended{ gpuEnded };
         // The driver loads its libraries under the process's loader lock, which the window and the font need as well:
         // start once the first frame is on screen.
         handover.waitShown();
-        if (!go.get() || quit) return;
+        if (!go.get() || quit || !useGpu) return;
         VulkanLibrary library = VulkanLibrary::system();
         auto g = std::make_unique<Gpu>();
         bool ok = library && g->start(library, Window::surfaceExtensions(), pipelineCache, true) && !quit &&
@@ -327,25 +384,32 @@ static int runWindow(const Options& opt) {
     if (!created || !shellStarted) {
         stop();
         render.join();
-        gpuStart.join();
+        if (!joinWithin(gpuStart, gpuDone)) quitNow(1);
         if (created) win.alert("Cannot start the shell process.");
         return 1;
     }
     win.runMessageLoop();
     stop();
-    win.finish(render);
-    gpuStart.join();
-    renderer.reset();
-    handover.take();
-    if (remember && win.savedPlacement(saved)) {
+    // A thread stuck in the driver (an init that never returns, a hung GPU) must not keep ccc from closing.
+    auto savePlacement = [&] {
+        if (!remember || !win.savedPlacement(saved)) return;
         saved.font = font.family;
         saved.points = font.points;
         saved.save();
+    };
+    if (!win.finish(render, renderDone, QUIT_WAIT)) {
+        savePlacement();
+        quitNow(exitCode);
     }
+    bool gpuStuck = !joinWithin(gpuStart, gpuDone);
+    renderer.reset();
+    handover.take();
+    savePlacement();
     tabs.closeAll();
     tabs.list.clear();
     tabs.closed.clear();
     session.end();
+    if (gpuStuck) quitNow(exitCode);
     return exitCode;
 }
 

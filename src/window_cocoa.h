@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -77,8 +78,10 @@ public:
         return create(instance, &sc, nullptr, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
     }
 
-    // A frame drawn on the CPU: shown in a plain layer over the Metal layer until the GPU presents.
-    static void showPixels(void* self, const void* bgra, uint32_t w, uint32_t h) {
+    // A frame drawn on the CPU: shown in a plain layer over the Metal layer until the GPU presents. The layer takes a
+    // whole image, so the changed rows do not matter here. Frames made faster than the main thread shows them replace
+    // each other: only the newest waits, and one dispatch at a time.
+    static void showPixels(void* self, const void* bgra, uint32_t w, uint32_t h, uint32_t, uint32_t) {
         Window* win = static_cast<Window*>(self);
         CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
         CFDataRef data = CFDataCreate(nullptr, static_cast<const UInt8*>(bgra), (CFIndex)w * h * 4);
@@ -89,7 +92,22 @@ public:
         CFRelease(data);
         CGColorSpaceRelease(space);
         if (!image) return;
-        win->post([win, image] {
+        {
+            std::lock_guard<std::mutex> l(win->pendingMutex);
+            if (win->pendingImage) CGImageRelease(win->pendingImage);
+            win->pendingImage = image;
+            if (win->pendingPosted) return;
+            win->pendingPosted = true;
+        }
+        win->post([win] {
+            CGImageRef image;
+            {
+                std::lock_guard<std::mutex> l(win->pendingMutex);
+                image = win->pendingImage;
+                win->pendingImage = nullptr;
+                win->pendingPosted = false;
+            }
+            if (!image) return;
             if (!win->pixelsStopped) {
                 if (!win->pixelsLayer) {
                     win->pixelsLayer = [[CALayer layer] retain];
@@ -115,6 +133,11 @@ public:
             [pixelsLayer release];
             pixelsLayer = nil;
         });
+    }
+
+    // The CPU draws again (the GPU was lost).
+    void resumePixels() {
+        post([this] { pixelsStopped = false; });
     }
 
     // macOS activates the window as it opens.
@@ -156,7 +179,15 @@ public:
         [a runModal];
     }
 
-    void finish(std::thread& render) { render.join(); }
+    // False (and detached) if the render thread has not ended within the limit.
+    bool finish(std::thread& render, std::future<void>& done, std::chrono::milliseconds limit) {
+        if (done.wait_for(limit) != std::future_status::ready) {
+            render.detach();
+            return false;
+        }
+        render.join();
+        return true;
+    }
 
     bool savedPlacement(WindowSettings& s) const {
         s.rect = placement;
@@ -469,6 +500,9 @@ private:
     CAMetalLayer* layer = nil;
     CALayer* pixelsLayer = nil;
     bool pixelsStopped = false;
+    std::mutex pendingMutex;
+    CGImageRef pendingImage = nullptr;
+    bool pendingPosted = false;
     CccDelegate* delegate = nil;
     InputQueue* inputs = nullptr;
     bool zoomed = false, fullscreen = false, hoverCtrl = false, dragging = false, swallowRelease = false;

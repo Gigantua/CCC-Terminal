@@ -28,6 +28,10 @@ public:
     // FIFO waits for the display by itself; otherwise the caller paces frames to the compositor.
     virtual bool pacesItself() const { return false; }
     virtual bool gpu() const = 0;
+    // A frame has reached the screen: until then the CPU's frame stays up.
+    virtual bool presented() const { return true; }
+    // The atlas or the window lost what was drawn: the next frame draws everything.
+    virtual void invalidate() {}
 
     GpuCell* cells(size_t count) { return static_cast<GpuCell*>(upload(CELLS, count * sizeof(GpuCell))); }
 };
