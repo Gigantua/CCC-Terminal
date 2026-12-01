@@ -85,16 +85,17 @@ inline bool atLeast(DWORD major, DWORD minor) {
 inline ULONGLONG tickCount64() {
     static const auto fn = proc<ULONGLONG(WINAPI*)()>(L"kernel32.dll", "GetTickCount64");
     if (fn) return fn();
-    // GetTickCount wraps after 49.7 days: count the wraps. A reading a little older than the last one is a race
-    // between threads, not a wrap.
-    static std::atomic<uint64_t> last{ 0 };
-    uint64_t prev = last.load();
-    for (;;) {
-        DWORD now = GetTickCount(), low = (DWORD)prev;
-        if (now < low && low - now < 0x10000000u) return prev;
-        uint64_t next = ((prev >> 32) + (now < low ? 1 : 0)) << 32 | now;
-        if (last.compare_exchange_weak(prev, next)) return next;
-    }
+    // GetTickCount wraps after 49.7 days: count the wraps. A spin lock (XCHG) and not a 64-bit compare-exchange,
+    // which a 486 does not have. Reading the tick inside the lock makes a smaller reading a wrap, never a race.
+    static std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    static DWORD last = 0, wraps = 0;
+    while (busy.test_and_set(std::memory_order_acquire)) Sleep(1); // 1, not 0: Windows 9x does not run a lower-priority holder for Sleep(0)
+    DWORD now = GetTickCount();
+    if (now < last) ++wraps;
+    last = now;
+    ULONGLONG r = (ULONGLONG)wraps << 32 | now;
+    busy.clear(std::memory_order_release);
+    return r;
 }
 
 // Cancels a read on h. Without CancelIoEx (Windows XP) only I/O this thread started can be cancelled.

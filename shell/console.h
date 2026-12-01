@@ -394,7 +394,7 @@ public:
         return std::unique_lock<std::mutex>(mutex, std::adopt_lock);
     }
 
-    std::atomic<uint64_t> generation{ 0 };
+    std::atomic<uint32_t> generation{ 0 };
 
 private:
     struct Segment {

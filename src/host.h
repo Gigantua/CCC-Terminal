@@ -19,7 +19,7 @@ struct WindowHost : ccc::Host {
     std::deque<std::string> lines;
     std::atomic<bool> waiting{ false }, wantKey{ false }, closed{ false }, exited{ true }, cancel{ false };
     std::atomic<os::Handle> child{ os::NO_HANDLE };
-    std::atomic<uint64_t> linesTaken{ 0 };
+    std::atomic<uint32_t> linesTaken{ 0 };
     std::atomic<uint32_t> fg{ TERM_FG }, bg{ TERM_BG };
     std::atomic<int> rows{ 25 }, cols{ 80 };
     const std::atomic<bool>* atPrompt = nullptr;

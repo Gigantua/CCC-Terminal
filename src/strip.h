@@ -87,11 +87,11 @@ struct StripHover {
 // Where a tab dragged from another ccc window would land; the dragging window reports the pointer.
 struct DropSlot {
     std::atomic<int> slot{ -1 };
-    std::atomic<long long> since{ 0 };
-    static long long nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    std::atomic<uint32_t> since{ 0 }; // milliseconds, wrapping
+    static uint32_t nowMs() { return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     bool set(int s) { since = nowMs(); return slot.exchange(s) != s; }
     // A drag that ends without word from the other window (it crashed) stops showing after 30 s.
-    int get() const { int s = slot.load(); return s >= 0 && nowMs() - since.load() < 30000 ? s : -1; }
+    int get() const { int s = slot.load(); return s >= 0 && (uint32_t)(nowMs() - since.load()) < 30000 ? s : -1; }
     // The slot for a screen point already converted to this window: its tab under the pointer, else the end.
     static int at(const Strip& s, int x, int y) {
         int tab = y >= 0 && y < s.height ? s.tabAt(x) : -1;

@@ -10,7 +10,7 @@ struct Bitmap {
     uint64_t key = 0;
 
     static uint64_t nextKey() {
-        static std::atomic<uint64_t> serial{ 0 };
+        static std::atomic<uint32_t> serial{ 0 }; // 32 bits: no 64-bit atomics on a 486
         return ++serial;
     }
 };
