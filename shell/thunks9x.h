@@ -4,7 +4,8 @@
 // 1. kernel32 functions that the static C runtime (and the C++ library) import but Windows 95 does not export.
 //    For each, __imp__Name@N is defined here as a pointer to a thunk, so the linker takes it instead of the one in
 //    kernel32.lib and Windows 95 finds nothing missing when it loads ccc. A thunk calls the real function when
-//    kernel32 has it and emulates it otherwise.
+//    kernel32 has it and emulates it otherwise; W functions that Windows 9x exports only as failing stubs (such as
+//    GetCommandLineW, which the C runtime uses for wmain's arguments) are always emulated there.
 // 2. The C++ library's mutex and condition variable (_Mtx_*, _Cnd_*). The library's own pick, on Windows before
 //    Vista, is the Concurrency Runtime, which needs timer queues, SLists and more that Windows 95 lacks. These
 //    are a counter with a semaphore (mutex) and a waiter list with an event per wait (condition variable), the
@@ -27,11 +28,15 @@
 
 namespace thunks9x {
 
-// The real function, or null when this kernel32 lacks it. Cached; a race only looks it up twice.
+inline bool win9x() { return (GetVersion() & 0x80000000) != 0; }
+
+// The real function, or null when this kernel32 lacks it. Cached; a race only looks it up twice. Windows 9x exports
+// some W functions only as stubs that fail (or return nothing): those are always emulated there.
 inline void* real(void* volatile* slot, const char* name) {
     void* p = *slot;
     if (!p) {
-        p = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("kernel32.dll"), name));
+        bool stub = win9x() && name[lstrlenA(name) - 1] == 'W';
+        p = stub ? nullptr : reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("kernel32.dll"), name));
         *slot = p ? p : reinterpret_cast<void*>(1);
     }
     return p == reinterpret_cast<void*>(1) ? nullptr : p;
@@ -59,6 +64,20 @@ THUNK9X(PVOID, EncodePointer, 4, (PVOID p), (p), { return p; })
 THUNK9X(PVOID, DecodePointer, 4, (PVOID p), (p), { return p; })
 
 THUNK9X(BOOL, IsDebuggerPresent, 0, (), (), { return FALSE; })
+
+// The C runtime builds wmain's arguments from GetCommandLineW, which Windows 9x does not implement: convert the ANSI
+// command line instead.
+THUNK9X(LPWSTR, GetCommandLineW, 0, (), (), {
+    static LPWSTR converted = nullptr;
+    if (!converted) {
+        LPCSTR a = GetCommandLineA();
+        int n = MultiByteToWideChar(CP_ACP, 0, a, -1, nullptr, 0);
+        LPWSTR w = static_cast<LPWSTR>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (n > 0 ? n : 1) * sizeof(WCHAR)));
+        if (w && n > 0) MultiByteToWideChar(CP_ACP, 0, a, -1, w, n);
+        converted = w;
+    }
+    return converted ? converted : const_cast<LPWSTR>(L"");
+})
 
 // No SSE2 and friends: the C runtime then takes its plain x86 paths (and never runs CPUID, which a 486 may lack).
 THUNK9X(BOOL, IsProcessorFeaturePresent, 4, (DWORD feature), (feature), {
@@ -424,5 +443,9 @@ int __cdecl _Cnd_broadcast(_Cnd_t c) {
 }
 
 }
+
+// The first line of a CCC_TRACE: this file is included first, so this runs before main.cpp's other static constructors.
+#include "trace.h"
+static const int ccc9x_traceStart = (trace("process start: C runtime ready"), 0);
 
 #endif

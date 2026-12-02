@@ -66,6 +66,9 @@ template <class F> F proc(const wchar_t* dll, const char* name) {
     return h ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(h, name))) : nullptr;
 }
 
+// Windows 95, 98 or Me: no overlapped I/O on files and pipes, no named pipe servers, W functions through unicows.dll.
+inline bool win9x() { return (GetVersion() & 0x80000000) != 0; }
+
 // A function Windows XP has but Windows 95 may not. CCC_FORCE_XP_PATHS does not hide it.
 template <class F> F proc9x(const wchar_t* dll, const char* name) {
     HMODULE h = systemLibrary(dll);
@@ -157,20 +160,6 @@ inline DWORD consoleProcessCount() {
 inline HWND consoleWindow() {
     static const auto fn = proc9x<HWND(WINAPI*)()>(L"kernel32.dll", "GetConsoleWindow");
     return fn ? fn() : nullptr;
-}
-
-// The command line as UTF-16. Windows 9x has GetCommandLineW, but take no chances with an empty one there.
-inline const wchar_t* commandLine() {
-    const wchar_t* w = GetCommandLineW();
-    if (w && *w) return w;
-    static wchar_t* converted = [] {
-        const char* a = GetCommandLineA();
-        int n = MultiByteToWideChar(CP_ACP, 0, a, -1, nullptr, 0);
-        wchar_t* r = static_cast<wchar_t*>(std::calloc(n > 0 ? n : 1, sizeof(wchar_t)));
-        if (r && n > 0) MultiByteToWideChar(CP_ACP, 0, a, -1, r, n);
-        return r;
-    }();
-    return converted ? converted : L"";
 }
 
 inline int localeThousandSeparator(wchar_t* out, int size) {

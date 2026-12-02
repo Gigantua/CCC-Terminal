@@ -16,6 +16,7 @@ inline bool launchInConsole(ConsoleServer& server, const std::string& exe, const
     if (!server.launch(os::wide(exe), wcmd, pi, err)) { error = (int)err; return false; }
     CloseHandle(pi.hThread);
     process.handle = pi.hProcess;
+    process.pid = pi.dwProcessId;
     return true;
 }
 #else
