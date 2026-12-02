@@ -119,7 +119,7 @@ public:
     void activate() { PostMessageW(hwnd, WM_ACTIVATE_NOW, 0, 0); }
     static constexpr UINT ACTIVATE_MS = 500;
 
-    static void allowForeground(unsigned long pid) { AllowSetForegroundWindow((DWORD)pid); }
+    static void allowForeground(unsigned long pid) { winx::allowSetForeground((DWORD)pid); }
 
     Menu menuView() const { return Menu(); }
 
@@ -130,11 +130,19 @@ public:
         DWORD pid = 0;
         GetWindowThreadProcessId(target, &pid);
         HANDLE proc = target ? OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid) : nullptr;
+        char line[128];
+        snprintf(line, sizeof line, "give tab: target window %p, process %lu, opened %p (error %lu)", (void*)target, pid, (void*)proc, proc ? 0 : GetLastError());
+        trace(line);
         if (!proc) return false;
         HANDLE src[3] = { h.in, h.out, h.process.handle };
         HANDLE dst[3] = {};
         bool ok = true;
-        for (int i = 0; i < 3 && ok; ++i) ok = DuplicateHandle(GetCurrentProcess(), src[i], proc, &dst[i], 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE;
+        // A missing handle (a tab whose process could not be opened) stays missing instead of failing the move.
+        for (int i = 0; i < 3 && ok; ++i) {
+            ok = !src[i] || DuplicateHandle(GetCurrentProcess(), src[i], proc, &dst[i], 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE;
+            snprintf(line, sizeof line, "give tab: handle %d duplicated: %s (error %lu)", i, ok ? "yes" : "no", ok ? 0 : GetLastError());
+            trace(line);
+        }
         TabHandoff sent = h;
         sent.in = dst[0];
         sent.out = dst[1];
@@ -142,6 +150,8 @@ public:
         COPYDATASTRUCT cd = { HANDOFF_DATA, sizeof(sent), &sent };
         DWORD_PTR accepted = 0;
         ok = ok && SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cd), SMTO_ABORTIFHUNG, 5000, &accepted) && accepted;
+        snprintf(line, sizeof line, "give tab: sent, accepted %lu, %s", (unsigned long)accepted, ok ? "moved" : "kept here");
+        trace(line);
         if (!ok)
             for (HANDLE d : dst)
                 if (d) DuplicateHandle(proc, d, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
@@ -161,6 +171,9 @@ public:
                 return TRUE;
             wchar_t cls[8] = {};
             if (w != s->self && GetClassNameW(w, cls, 8) && !wcscmp(cls, L"ccc")) s->found = w;
+            char line[96];
+            snprintf(line, sizeof line, "window at the drop: %p, %s", (void*)w, w == s->self ? "this window" : s->found ? "a ccc window" : "not ccc");
+            trace(line);
             return FALSE;
         }, reinterpret_cast<LPARAM>(&search));
         return search.found;
@@ -172,8 +185,7 @@ public:
 
     void bell() {
         if (GetForegroundWindow() == hwnd) return;
-        FLASHWINFO f = { sizeof(f), hwnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0 };
-        FlashWindowEx(&f);
+        winx::flashUntilForeground(hwnd);
     }
 
     void progress(int state, int value) { PostMessageW(hwnd, WM_PROGRESS, (WPARAM)state, (LPARAM)value); }
@@ -298,7 +310,7 @@ public:
         GetWindowRect(hwnd, &outer);
         GetClientRect(hwnd, &inner);
         int frameW = (outer.right - outer.left) - inner.right, frameH = (outer.bottom - outer.top) - inner.bottom;
-        if (restore && MonitorFromRect(restore, MONITOR_DEFAULTTONULL)) {
+        if (restore && winx::onAMonitor(*restore)) {
             WINDOWPLACEMENT wp = { sizeof(wp) };
             wp.rcNormalPosition = *restore;
             bool maximize = (restoreMaximized || show == SW_SHOWMAXIMIZED) && !passive;
@@ -335,12 +347,12 @@ public:
     void toggleFullscreen() {
         DWORD style = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
         if (!fullscreen) {
-            MONITORINFO mi = { sizeof(mi) };
-            if (!GetWindowPlacement(hwnd, &placement) || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) return;
+            RECT monitor;
+            if (!GetWindowPlacement(hwnd, &placement) || !winx::monitorOf(hwnd, monitor)) return;
             fullscreen = true;
             SetWindowLongW(hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
-            SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
-                         mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            SetWindowPos(hwnd, HWND_TOP, monitor.left, monitor.top, monitor.right - monitor.left, monitor.bottom - monitor.top,
+                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         }
         else {
             fullscreen = false;
@@ -424,7 +436,7 @@ private:
 
     void trackLeave(DWORD flags) {
         TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE | flags, hwnd, 0 };
-        TrackMouseEvent(&t);
+        winx::trackMouse(&t);
     }
 
     LRESULT hitTest(int sx, int sy) {
@@ -550,7 +562,7 @@ private:
                 SIZE size = { o.width, o.height };
                 POINT origin = {};
                 BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-                UpdateLayeredWindow(outlineWindow, screen, &at, &size, memory, &origin, 0, &blend, ULW_ALPHA);
+                winx::updateLayeredWindow(outlineWindow, screen, &at, &size, memory, &origin, &blend);
                 SelectObject(memory, old);
                 DeleteObject(bitmap);
                 outlineReady = true;
@@ -620,7 +632,11 @@ private:
     }
 
     LRESULT receiveTab(const COPYDATASTRUCT* cd) {
-        if (cd->dwData != HANDOFF_DATA || cd->cbData != sizeof(TabHandoff)) return FALSE;
+        if (cd->dwData != HANDOFF_DATA || cd->cbData != sizeof(TabHandoff)) {
+            trace("tab received: not a ccc tab, or from another ccc version");
+            return FALSE;
+        }
+        trace("tab received");
         TabHandoff h;
         std::memcpy(&h, cd->lpData, sizeof h);
         POINT p = { h.x, h.y };
@@ -637,8 +653,8 @@ private:
 
     void showProgress(int state, int value) {
         if (!taskbar) {
-            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-            if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&taskbar))) || FAILED(taskbar->HrInit())) {
+            winx::comInit(COINIT_APARTMENTTHREADED);
+            if (FAILED(winx::comCreate(CLSID_TaskbarList, IID_PPV_ARGS(&taskbar))) || FAILED(taskbar->HrInit())) {
                 if (taskbar) taskbar->Release();
                 taskbar = nullptr;
                 return;
@@ -761,7 +777,11 @@ private:
                 // No compositor (XP, Vista/7 without Aero): Windows would paint its frame inside the window, so the
                 // whole window is client area. Maximized, the window reaches past the screen by the frame width.
                 auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
-                if (maximized()) InflateRect(&params->rgrc[0], -resizeBorder(), -resizeBorder());
+                if (maximized()) {
+                    RECT& r = params->rgrc[0];
+                    int b = resizeBorder();
+                    r = { r.left + b, r.top + b, r.right - b, r.bottom - b };
+                }
                 return 0;
             }
             if (wp && !fullscreen) {

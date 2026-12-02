@@ -10,6 +10,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <objbase.h>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -65,6 +66,15 @@ template <class F> F proc(const wchar_t* dll, const char* name) {
     return h ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(h, name))) : nullptr;
 }
 
+// Windows 95, 98 or Me: no overlapped I/O on files and pipes, no named pipe servers, W functions through unicows.dll.
+inline bool win9x() { return (GetVersion() & 0x80000000) != 0; }
+
+// A function Windows XP has but Windows 95 may not. CCC_FORCE_XP_PATHS does not hide it.
+template <class F> F proc9x(const wchar_t* dll, const char* name) {
+    HMODULE h = systemLibrary(dll);
+    return h ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(h, name))) : nullptr;
+}
+
 // The Windows version (6.1 is Windows 7), from RtlGetVersion so no manifest can hide it.
 // Reports 5.1 under CCC_FORCE_XP_PATHS.
 inline bool atLeast(DWORD major, DWORD minor) {
@@ -85,30 +95,71 @@ inline bool atLeast(DWORD major, DWORD minor) {
 inline ULONGLONG tickCount64() {
     static const auto fn = proc<ULONGLONG(WINAPI*)()>(L"kernel32.dll", "GetTickCount64");
     if (fn) return fn();
-    // GetTickCount wraps after 49.7 days: count the wraps. A reading a little older than the last one is a race
-    // between threads, not a wrap.
-    static std::atomic<uint64_t> last{ 0 };
-    uint64_t prev = last.load();
-    for (;;) {
-        DWORD now = GetTickCount(), low = (DWORD)prev;
-        if (now < low && low - now < 0x10000000u) return prev;
-        uint64_t next = ((prev >> 32) + (now < low ? 1 : 0)) << 32 | now;
-        if (last.compare_exchange_weak(prev, next)) return next;
-    }
+    // GetTickCount wraps after 49.7 days: count the wraps. A spin lock (XCHG) and not a 64-bit compare-exchange,
+    // which a 486 does not have. Reading the tick inside the lock makes a smaller reading a wrap, never a race.
+    static std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    static DWORD last = 0, wraps = 0;
+    while (busy.test_and_set(std::memory_order_acquire)) Sleep(1); // 1, not 0: Windows 9x does not run a lower-priority holder for Sleep(0)
+    DWORD now = GetTickCount();
+    if (now < last) ++wraps;
+    last = now;
+    ULONGLONG r = (ULONGLONG)wraps << 32 | now;
+    busy.clear(std::memory_order_release);
+    return r;
 }
 
-// Cancels a read on h. Without CancelIoEx (Windows XP) only I/O this thread started can be cancelled.
+// Cancels a read on h. Without CancelIoEx (Windows XP) only I/O this thread started can be cancelled; Windows 9x
+// has neither.
 inline void cancelIo(HANDLE h, OVERLAPPED* ov) {
-    static const auto fn = proc<BOOL(WINAPI*)(HANDLE, OVERLAPPED*)>(L"kernel32.dll", "CancelIoEx");
-    if (fn) fn(h, ov);
-    else CancelIo(h);
+    static const auto ex = proc<BOOL(WINAPI*)(HANDLE, OVERLAPPED*)>(L"kernel32.dll", "CancelIoEx");
+    static const auto plain = proc9x<BOOL(WINAPI*)(HANDLE)>(L"kernel32.dll", "CancelIo");
+    if (ex) ex(h, ov);
+    else if (plain) plain(h);
 }
 
-// FindFirstFileExW with the faster Windows 7 options (no short names, large fetch) where they exist.
+// FindFirstFileExW with the faster Windows 7 options (no short names, large fetch) where they exist; FindFirstFileW
+// on Windows 9x.
 inline HANDLE findFirstFile(const wchar_t* pattern, WIN32_FIND_DATAW* fd, bool shortNames, bool largeFetch) {
+    typedef HANDLE(WINAPI * Fn)(LPCWSTR, FINDEX_INFO_LEVELS, void*, FINDEX_SEARCH_OPS, void*, DWORD);
+    static const auto fn = proc9x<Fn>(L"kernel32.dll", "FindFirstFileExW");
+    if (!fn) return FindFirstFileW(pattern, fd);
     bool basic = atLeast(6, 1);
-    return FindFirstFileExW(pattern, shortNames || !basic ? FindExInfoStandard : (FINDEX_INFO_LEVELS)1 /* FindExInfoBasic */, fd, FindExSearchNameMatch, nullptr,
-                            largeFetch && basic ? 2 /* FIND_FIRST_EX_LARGE_FETCH */ : 0);
+    return fn(pattern, shortNames || !basic ? FindExInfoStandard : (FINDEX_INFO_LEVELS)1 /* FindExInfoBasic */, fd, FindExSearchNameMatch, nullptr,
+              largeFetch && basic ? 2 /* FIND_FIRST_EX_LARGE_FETCH */ : 0);
+}
+
+// MoveFileExW. Windows 9x exports it but does not implement it: there MOVEFILE_REPLACE_EXISTING deletes the target
+// first, and MoveFileW moves files across drives by itself.
+inline BOOL moveFileEx(const wchar_t* from, const wchar_t* to, DWORD flags) {
+    if (MoveFileExW(from, to, flags)) return TRUE;
+    if (GetLastError() != ERROR_CALL_NOT_IMPLEMENTED) return FALSE;
+    if (flags & MOVEFILE_REPLACE_EXISTING) {
+        DWORD a = GetFileAttributesW(to);
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY) && _wcsicmp(from, to)) DeleteFileW(to);
+    }
+    return MoveFileW(from, to);
+}
+
+inline DWORD processId(HANDLE process) {
+    static const auto fn = proc9x<DWORD(WINAPI*)(HANDLE)>(L"kernel32.dll", "GetProcessId");
+    return fn ? fn(process) : 0;
+}
+
+inline void setProcessAffinity(HANDLE process, DWORD_PTR mask) {
+    static const auto fn = proc9x<BOOL(WINAPI*)(HANDLE, DWORD_PTR)>(L"kernel32.dll", "SetProcessAffinityMask");
+    if (fn) fn(process, mask);
+}
+
+// How many processes share this console, or 0 when Windows cannot tell (before XP).
+inline DWORD consoleProcessCount() {
+    static const auto fn = proc9x<DWORD(WINAPI*)(LPDWORD, DWORD)>(L"kernel32.dll", "GetConsoleProcessList");
+    DWORD ids[2];
+    return fn ? fn(ids, 2) : 0;
+}
+
+inline HWND consoleWindow() {
+    static const auto fn = proc9x<HWND(WINAPI*)()>(L"kernel32.dll", "GetConsoleWindow");
+    return fn ? fn() : nullptr;
 }
 
 inline int localeThousandSeparator(wchar_t* out, int size) {
@@ -251,6 +302,82 @@ inline BOOL adjustWindowRect(RECT* r, DWORD style, DWORD exStyle, UINT dpi) {
 inline int systemMetric(int index, UINT dpi) {
     static const auto fn = proc<int(WINAPI*)(int, UINT)>(L"user32.dll", "GetSystemMetricsForDpi");
     return fn ? fn(index, dpi) : GetSystemMetrics(index);
+}
+
+// --- user32 and ole32 functions newer than Windows 95 ---
+
+inline void allowSetForeground(DWORD pid) {
+    static const auto fn = proc9x<BOOL(WINAPI*)(DWORD)>(L"user32.dll", "AllowSetForegroundWindow");
+    if (fn) fn(pid);
+}
+
+// Flashes the taskbar button until the window comes to the front; one flash without FlashWindowEx.
+inline void flashUntilForeground(HWND hwnd) {
+    static const auto fn = proc9x<BOOL(WINAPI*)(PFLASHWINFO)>(L"user32.dll", "FlashWindowEx");
+    FLASHWINFO f = { sizeof(f), hwnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0 };
+    if (fn) fn(&f);
+    else FlashWindow(hwnd, TRUE);
+}
+
+// The primary screen, for Windows without multiple-monitor functions.
+inline RECT primaryScreen() { return RECT{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) }; }
+
+// True when r is at least partly on a monitor.
+inline bool onAMonitor(const RECT& r) {
+    static const auto fn = proc9x<HMONITOR(WINAPI*)(LPCRECT, DWORD)>(L"user32.dll", "MonitorFromRect");
+    if (fn) return fn(&r, MONITOR_DEFAULTTONULL) != nullptr;
+    RECT screen = primaryScreen(), both;
+    return IntersectRect(&both, &r, &screen) != FALSE;
+}
+
+// The full rectangle of the monitor that has most of the window.
+inline bool monitorOf(HWND hwnd, RECT& out) {
+    static const auto from = proc9x<HMONITOR(WINAPI*)(HWND, DWORD)>(L"user32.dll", "MonitorFromWindow");
+    static const auto info = proc9x<BOOL(WINAPI*)(HMONITOR, LPMONITORINFO)>(L"user32.dll", "GetMonitorInfoW");
+    if (!from || !info) { out = primaryScreen(); return true; }
+    MONITORINFO mi = { sizeof(mi) };
+    if (!info(from(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
+    out = mi.rcMonitor;
+    return true;
+}
+
+// WM_MOUSELEAVE on request; Windows 95 has no TrackMouseEvent (and sends none).
+inline void trackMouse(TRACKMOUSEEVENT* t) {
+    static const auto fn = proc9x<BOOL(WINAPI*)(LPTRACKMOUSEEVENT)>(L"user32.dll", "TrackMouseEvent");
+    if (fn) fn(t);
+}
+
+// Layered windows are Windows 2000 and later.
+inline bool updateLayeredWindow(HWND hwnd, HDC screen, POINT* at, SIZE* size, HDC memory, POINT* origin, BLENDFUNCTION* blend) {
+    static const auto fn = proc9x<BOOL(WINAPI*)(HWND, HDC, POINT*, SIZE*, HDC, POINT*, COLORREF, BLENDFUNCTION*, DWORD)>(L"user32.dll", "UpdateLayeredWindow");
+    return fn && fn(hwnd, screen, at, size, memory, origin, 0, blend, ULW_ALPHA);
+}
+
+// The character a key makes in the current layout: ToUnicodeEx, else (Windows 9x) ToAscii in the ANSI code page.
+inline int keyChar(UINT vk, UINT scan, const BYTE* keys, wchar_t* out, int size) {
+    static const auto toUnicode = proc9x<int(WINAPI*)(UINT, UINT, const BYTE*, LPWSTR, int, UINT, HKL)>(L"user32.dll", "ToUnicodeEx");
+    static const auto layout = proc9x<HKL(WINAPI*)(DWORD)>(L"user32.dll", "GetKeyboardLayout");
+    if (toUnicode && layout) return toUnicode(vk, scan, keys, out, size, 4 /* no keyboard state change, Windows 10 1607 */, layout(0));
+    WORD c[2] = {};
+    int n = ToAscii(vk, scan, keys, c, 0);
+    if (n <= 0) return n;
+    char a[2] = { (char)c[0], (char)c[1] };
+    return MultiByteToWideChar(CP_ACP, 0, a, n, out, size);
+}
+
+// COM, looked up so that ccc does not import ole32.dll: CoInitializeEx is not in Windows 95's ole32 (without DCOM);
+// CoInitialize is the apartment-threaded case.
+inline HRESULT comInit(DWORD model) {
+    static const auto ex = proc9x<HRESULT(WINAPI*)(LPVOID, DWORD)>(L"ole32.dll", "CoInitializeEx");
+    static const auto plain = proc9x<HRESULT(WINAPI*)(LPVOID)>(L"ole32.dll", "CoInitialize");
+    if (ex) return ex(nullptr, model);
+    return model == COINIT_APARTMENTTHREADED && plain ? plain(nullptr) : E_NOTIMPL;
+}
+
+inline HRESULT comCreate(REFCLSID cls, REFIID iid, void** out) {
+    static const auto fn = proc9x<HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*)>(L"ole32.dll", "CoCreateInstance");
+    *out = nullptr;
+    return fn ? fn(cls, nullptr, CLSCTX_INPROC_SERVER, iid, out) : E_NOTIMPL;
 }
 
 // DWM window attributes (dwmapi.dll is Windows Vista and later).

@@ -1,5 +1,6 @@
 #pragma once
 #include "ccc.h"
+#include "trace.h"
 #include <algorithm>
 
 namespace ccc {
@@ -51,17 +52,22 @@ struct StdHost : Host {
 };
 
 inline int cliMain() {
+    trace("cli: start");
     os::handleSignals([] { if (g_shell) g_shell->interrupt(); });
+    trace("cli: console control handler set");
     StdHost host;
     Shell sh(host);
+    trace("cli: shell made");
     g_shell = &sh;
     std::string cl = os::commandLine();
+    trace(("cli: command line: " + cl).c_str());
     sh.cmdline = cl;
     size_t i = tokenEnd(cl);
     std::string command;
     bool runAndExit = false, runAndStay = false, noAutoRun = false;
     int color = -1;
     sh.applyRegistryDefaults();
+    trace("cli: registry defaults read");
     while (i < cl.size()) {
         while (i < cl.size() && (cl[i] == ' ' || cl[i] == '\t')) ++i;
         if (i + 1 >= cl.size() || cl[i] != '/') break;
@@ -97,11 +103,18 @@ inline int cliMain() {
     int rc = 0;
     try {
         if (!noAutoRun) sh.runAutoRun();
+        trace("cli: autorun done");
         if (color >= 0 && (color >> 4 & 15) != (color & 15)) host.setColor(color);
         else if (!runAndExit) sh.applyDefaultColor();
-        if (runAndExit) return sh.runLine(command, nullptr);
+        if (runAndExit) {
+            trace(("cli: running: " + command).c_str());
+            int r = sh.runLine(command, nullptr);
+            trace("cli: command done");
+            return r;
+        }
         if (!runAndStay) sh.stdoutSink().write(Shell::banner());
         if (runAndStay) sh.runLine(command, nullptr);
+        trace("cli: interactive");
         rc = sh.run();
     }
     catch (ExitShell& e) { rc = e.code; }

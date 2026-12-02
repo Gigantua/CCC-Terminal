@@ -128,7 +128,7 @@ private:
     static bool claim(const std::filesystem::path& from, const std::filesystem::path& to, std::string& text) {
 #ifdef _WIN32
         // Fails with a sharing violation while the owning window still holds the file.
-        if (!MoveFileExW(from.c_str(), to.c_str(), 0)) return false;
+        if (!MoveFileW(from.c_str(), to.c_str())) return false;
         HANDLE h = CreateFileW(to.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) return true;
         char buf[4096];

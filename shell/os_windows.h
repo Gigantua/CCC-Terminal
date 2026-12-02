@@ -69,10 +69,12 @@ inline bool detachedStart() { return false; }
 // Window mode: close the console Windows made for ccc alone (a start from Explorer, a shortcut or Run on Windows
 // before 11 24H2, where the manifest's detached console policy is unknown). A console shared with others, such as
 // the cmd.exe ccc was typed into, stays. Tabs run in processes of their own, with consoles of their own.
+// Windows 9x (and 2000) cannot count the processes on a console: ccc lets go of it anyway. Windows closes a console
+// only when no process is left on it, so one shared with COMMAND.COM stays and one made for ccc alone closes.
 inline void releaseOwnConsole() {
-    DWORD ids[2];
-    if (GetConsoleProcessList(ids, 2) != 1) return;
-    if (HWND w = GetConsoleWindow()) ShowWindow(w, SW_HIDE);
+    DWORD sharing = winx::consoleProcessCount();
+    if (sharing > 1) return;
+    if (HWND w = sharing ? winx::consoleWindow() : nullptr) ShowWindow(w, SW_HIDE);
     FreeConsole();
 }
 
@@ -158,8 +160,12 @@ inline Handle openRead(const std::string& path) {
 
 inline Handle openWrite(const std::string& path, bool append) {
     SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, FALSE };
-    return opened(CreateFileW(wide(path).c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                              append ? OPEN_ALWAYS : CREATE_ALWAYS, 0, nullptr));
+    // Windows 9x knows no FILE_APPEND_DATA: there the end is sought once.
+    bool seek = append && winx::win9x();
+    HANDLE h = CreateFileW(wide(path).c_str(), append && !seek ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                           append ? OPEN_ALWAYS : CREATE_ALWAYS, 0, nullptr);
+    if (seek && h != INVALID_HANDLE_VALUE) SetFilePointer(h, 0, nullptr, FILE_END);
+    return opened(h);
 }
 
 inline Handle openNull() { return opened(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr)); }
@@ -190,7 +196,8 @@ inline bool createReadPipe(Handle& read, Handle& write) {
     // PIPE_REJECT_REMOTE_CLIENTS is Windows Vista and later.
     read = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                             PIPE_TYPE_BYTE | PIPE_WAIT | (winx::atLeast(6, 0) ? PIPE_REJECT_REMOTE_CLIENTS : 0), 1, PIPE_BYTES, PIPE_BYTES, 0, nullptr);
-    if (read == INVALID_HANDLE_VALUE) { read = write = NO_HANDLE; return false; }
+    // Windows 9x has no named pipe servers: an anonymous pipe, read without overlapped I/O (see PipeReader).
+    if (read == INVALID_HANDLE_VALUE) return createPipe(read, write, PIPE_BYTES);
     write = CreateFileW(name, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (write == INVALID_HANDLE_VALUE) { CloseHandle(read); read = write = NO_HANDLE; return false; }
     return true;
@@ -198,6 +205,8 @@ inline bool createReadPipe(Handle& read, Handle& write) {
 
 struct Process {
     HANDLE handle = nullptr;
+    // Kept from creation: Windows 9x has no GetProcessId to ask the handle.
+    DWORD pid = 0;
     bool operator==(const Process& o) const { return handle == o.handle; }
     bool operator!=(const Process& o) const { return handle != o.handle; }
 };
@@ -218,10 +227,21 @@ public:
     PipeReader(const PipeReader&) = delete;
     PipeReader& operator=(const PipeReader&) = delete;
     bool start(char* p, size_t capacity) {
+        if (winx::win9x()) {
+            // No overlapped reads on Windows 9x: a plain read, done when start returns.
+            DWORD n = 0;
+            got = ReadFile(from, p, (DWORD)capacity, &n, nullptr) ? n : 0;
+            return got != 0;
+        }
         pending = ReadFile(from, p, (DWORD)capacity, nullptr, &ov) || GetLastError() == ERROR_IO_PENDING;
         return pending;
     }
     size_t finish() {
+        if (got) {
+            size_t n = got;
+            got = 0;
+            return n;
+        }
         if (!pending) return 0;
         pending = false;
         if (WaitForSingleObject(ov.hEvent, 0) != WAIT_OBJECT_0) {
@@ -240,6 +260,7 @@ private:
     HANDLE from, writerExit;
     OVERLAPPED ov = {};
     bool pending = false, writerGone = false;
+    size_t got = 0;
 };
 
 inline FileTime toFileTime(FILETIME ft) {
@@ -303,7 +324,7 @@ inline bool mapFile(const std::string& path, Mapped& m) {
     HANDLE h = CreateFileW(wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz;
-    GetFileSizeEx(h, &sz);
+    sz.LowPart = GetFileSize(h, (DWORD*)&sz.HighPart);
     m = Mapped();
     if (sz.QuadPart == 0) { CloseHandle(h); return true; }
     HANDLE map = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -326,7 +347,7 @@ inline bool removeDirectory(const std::string& path) { return RemoveDirectoryW(w
 inline bool removeFile(const std::string& path) { return DeleteFileW(wide(path).c_str()) != 0; }
 inline bool renameFile(const std::string& from, const std::string& to) { return MoveFileW(wide(from).c_str(), wide(to).c_str()) != 0; }
 inline bool moveFile(const std::string& from, const std::string& to) {
-    return MoveFileExW(wide(from).c_str(), wide(to).c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) != 0;
+    return winx::moveFileEx(wide(from).c_str(), wide(to).c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) != 0;
 }
 inline bool copyFile(const std::string& from, const std::string& to, uint32_t flags) {
     return CopyFileExW(wide(from).c_str(), wide(to).c_str(), nullptr, nullptr, nullptr, flags) != 0;
@@ -421,13 +442,17 @@ inline bool volumeInfo(const std::string& path, Volume& v) {
 }
 
 inline std::string fileOwner(const std::string& path) {
+    // Windows 9x has no file owners (and no GetNamedSecurityInfoW).
+    static const auto getInfo = winx::proc9x<decltype(&GetNamedSecurityInfoW)>(L"advapi32.dll", "GetNamedSecurityInfoW");
+    static const auto lookup = winx::proc9x<decltype(&LookupAccountSidW)>(L"advapi32.dll", "LookupAccountSidW");
     PSID sid = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
-    if (GetNamedSecurityInfoW(wide(path).c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &sid, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS) return "...";
+    if (!getInfo || !lookup) return "...";
+    if (getInfo(wide(path).c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &sid, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS) return "...";
     wchar_t name[256], domain[256];
     DWORD n = 256, d = 256;
     SID_NAME_USE use;
-    std::string r = LookupAccountSidW(nullptr, sid, name, &n, domain, &d, &use) ? narrow(domain) + "\\" + narrow(name) : "...";
+    std::string r = lookup(nullptr, sid, name, &n, domain, &d, &use) ? narrow(domain) + "\\" + narrow(name) : "...";
     LocalFree(sd);
     return r;
 }
@@ -576,6 +601,18 @@ inline std::string versionLine() {
     OSVERSIONINFOW v = { sizeof(v) };
     auto fn = (RtlGetVersionFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
     if (fn) fn(&v);
+    else {
+        // Windows 9x has no RtlGetVersion. Its own ver says "Windows 95. [Version 4.00.950]" (98: "Windows 98
+        // [Version 4.10.1998]"): the build is the low word, the minor version has two digits.
+        OSVERSIONINFOA a = { sizeof(a) };
+        if (GetVersionExA(&a) && a.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS) {
+            const char* name = a.dwMinorVersion < 10 ? "Windows 95." : a.dwMinorVersion < 90 ? "Windows 98" : "Windows Millennium";
+            char text[96];
+            snprintf(text, sizeof(text), "%s [Version %lu.%02lu.%lu]", name, a.dwMajorVersion, a.dwMinorVersion, a.dwBuildNumber & 0xFFFF);
+            return text;
+        }
+        v.dwMajorVersion = a.dwMajorVersion, v.dwMinorVersion = a.dwMinorVersion, v.dwBuildNumber = a.dwBuildNumber;
+    }
     DWORD ubr = 0, sz = sizeof(ubr);
     winx::regGetValue(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"UBR", RRF_RT_REG_DWORD, nullptr, &ubr, &sz);
     return "Microsoft Windows [Version " + std::to_string(v.dwMajorVersion) + "." + std::to_string(v.dwMinorVersion) + "." +
@@ -642,6 +679,7 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     if (!ok) return false;
     CloseHandle(pi.hThread);
     p.handle = pi.hProcess;
+    p.pid = pi.dwProcessId;
     return true;
 }
 
@@ -658,7 +696,7 @@ inline bool waitProcessFor(Process& p, unsigned ms) { return WaitForSingleObject
 
 inline void killProcess(const Process& p) { TerminateProcess(p.handle, 1); }
 
-inline unsigned long processId(const Process& p) { return GetProcessId(p.handle); }
+inline unsigned long processId(const Process& p) { return p.pid ? p.pid : winx::processId(p.handle); }
 
 inline bool readSharedMemory(const std::string& name, size_t offset, size_t size, std::string& out) {
     HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, wide(name).c_str());
@@ -672,11 +710,17 @@ inline bool readSharedMemory(const std::string& name, size_t offset, size_t size
     return ok;
 }
 
-inline Process openProcess(unsigned long pid) { return { winx::openProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, (DWORD)pid) }; }
+inline Process openProcess(unsigned long pid) {
+    Process p;
+    p.handle = winx::openProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, (DWORD)pid);
+    p.pid = p.handle ? (DWORD)pid : 0;
+    return p;
+}
 
 inline void closeProcess(Process& p) {
     if (p.handle) CloseHandle(p.handle);
     p.handle = nullptr;
+    p.pid = 0;
 }
 
 inline int showCommand(Show s) { return s == Show::Minimized ? SW_SHOWMINNOACTIVE : s == Show::Maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL; }
@@ -717,7 +761,7 @@ inline bool launch(const Launch& l, int& exitCode) {
     BOOL ok = CreateProcessW(wide(l.exe).c_str(), &cmdline[0], nullptr, nullptr, FALSE, flags, block.empty() ? nullptr : block.data(),
                              l.dir.empty() ? nullptr : wd.c_str(), &si.StartupInfo, &pi);
     if (!ok) return false;
-    if (l.affinity) { SetProcessAffinityMask(pi.hProcess, (DWORD_PTR)l.affinity); ResumeThread(pi.hThread); }
+    if (l.affinity) { winx::setProcessAffinity(pi.hProcess, (DWORD_PTR)l.affinity); ResumeThread(pi.hThread); }
     CloseHandle(pi.hThread);
     DWORD code = 0;
     if (l.wait) { WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); }

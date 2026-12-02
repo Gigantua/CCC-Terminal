@@ -69,7 +69,7 @@ public:
     // Direct2D and WIC draw color glyphs (emoji) only, and start with the first one. Without DirectWrite (Windows XP)
     // GDI draws every glyph.
     bool init() {
-        if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
+        if (FAILED(winx::comInit(COINIT_MULTITHREADED))) return false;
         // dwrite.dll and d2d1.dll are looked up at run time: Windows XP has neither.
         auto createFactory = winx::proc<HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**)>(L"dwrite.dll", "DWriteCreateFactory");
         if (createFactory && SUCCEEDED(createFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf())))) {
@@ -242,7 +242,7 @@ private:
             auto createFactory = winx::proc<HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**)>(L"d2d1.dll", "D2D1CreateFactory");
             if (!createFactory || FAILED(createFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, reinterpret_cast<void**>(d2d.GetAddressOf())))) return false;
         }
-        if (!wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(wic.ReleaseAndGetAddressOf())))) return false;
+        if (!wic && FAILED(winx::comCreate(CLSID_WICImagingFactory, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(wic.ReleaseAndGetAddressOf())))) return false;
         if (FAILED(wic->CreateBitmap(MAX_CELLS * m.cellW, m.cellH, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap))) return false;
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);

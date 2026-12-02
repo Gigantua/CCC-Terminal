@@ -66,8 +66,20 @@
     </ClCompile>
     <Link>
       <MinimumRequiredVersion>5.01</MinimumRequiredVersion>
+      <!-- Before the system libraries: W functions go through unicows.dll on Windows 9x, straight to Windows on NT. -->
+      <!-- libunicows (2008) is not marked SafeSEH-compatible. -->
+      <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
+      <AdditionalDependencies>$(ProjectDir)obj\unicows\libunicows.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <PostBuildEvent>
+      <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)tools\pe_os4.ps1" "$(TargetPath)" &amp;&amp; copy /y "$(ProjectDir)obj\unicows\unicows.dll" "$(OutDir)" &gt;nul</Command>
+      <Message>Windows 95: PE versions 4.0, unicows.dll</Message>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
+  <!-- The Windows 9x pieces (libunicows, unicows.dll) are downloaded once into obj\unicows. -->
+  <Target Name="FetchUnicows" BeforeTargets="ClCompile" Condition="'$(Platform)'=='Win32' And (!Exists('$(ProjectDir)obj\unicows\libunicows.lib') Or !Exists('$(ProjectDir)obj\unicows\unicows.dll'))">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tools\fetch_unicows.ps1&quot;" />
+  </Target>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
     <ClCompile>
       <Optimization>Disabled</Optimization>
@@ -131,6 +143,7 @@
     <ClInclude Include="shell\server.h" />
     <ClInclude Include="shell\shell.h" />
     <ClInclude Include="shell\simd.h" />
+    <ClInclude Include="shell\thunks9x.h" />
     <ClInclude Include="shell\unicode.h" />
     <ClInclude Include="shell\util.h" />
     <ClInclude Include="shell\vt.h" />

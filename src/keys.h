@@ -10,7 +10,7 @@ inline char32_t layoutChar(unsigned vk, unsigned scan, bool shift) {
     BYTE keys[256] = {};
     if (shift) keys[VK_SHIFT] = 0x80;
     wchar_t buf[8];
-    int n = ToUnicodeEx(vk, scan, keys, buf, 8, 4, GetKeyboardLayout(0));
+    int n = winx::keyChar(vk, scan, keys, buf, 8);
     return n != 0 && buf[0] >= 0x20 && buf[0] != 0x7F ? (char32_t)buf[0] : 0;
 }
 
