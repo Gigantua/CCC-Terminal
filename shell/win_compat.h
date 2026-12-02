@@ -59,18 +59,31 @@ inline HMODULE systemLibrary(const wchar_t* name) {
     return LoadLibraryW(path);
 }
 
+// True for a W function where shell/thunks9x.h takes the ANSI path: Windows 9x exports most W functions only as
+// stubs that fail, so they are not looked up there.
+inline bool wideStub(const char* name) {
+#if defined(_M_IX86)
+    return thunks9x::ansi() && name[std::strlen(name) - 1] == 'W';
+#else
+    (void)name;
+    return false;
+#endif
+}
+
 // A function of a system DLL, or null when this Windows does not have it.
 template <class F> F proc(const wchar_t* dll, const char* name) {
-    if (forceXp()) return nullptr;
+    if (forceXp() || wideStub(name)) return nullptr;
     HMODULE h = systemLibrary(dll);
     return h ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(h, name))) : nullptr;
 }
 
-// Windows 95, 98 or Me: no overlapped I/O on files and pipes, no named pipe servers, W functions through unicows.dll.
+// Windows 95, 98 or Me: no overlapped I/O on files and pipes, no named pipe servers, W functions through the
+// thunks in shell/thunks9x.h.
 inline bool win9x() { return (GetVersion() & 0x80000000) != 0; }
 
 // A function Windows XP has but Windows 95 may not. CCC_FORCE_XP_PATHS does not hide it.
 template <class F> F proc9x(const wchar_t* dll, const char* name) {
+    if (wideStub(name)) return nullptr;
     HMODULE h = systemLibrary(dll);
     return h ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(h, name))) : nullptr;
 }

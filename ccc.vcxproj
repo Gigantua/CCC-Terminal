@@ -36,6 +36,11 @@
     <UseDebugLibraries>false</UseDebugLibraries>
     <WholeProgramOptimization>true</WholeProgramOptimization>
   </PropertyGroup>
+  <!-- With link-time code generation, ccc's own calls would import the W functions instead of taking the import pointers
+       that shell/thunks9x.h defines; one translation unit gains nothing from it. -->
+  <PropertyGroup Condition="'$(Platform)'=='Win32' And '$(Configuration)'=='Release'" Label="Configuration">
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+  </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
     <OutDir>$(ProjectDir)bin\</OutDir>
