@@ -34,6 +34,9 @@ inline TabHandoff adoptedHandoff(unsigned long pid, int x, int y) {
 
 inline void tearTab(Tabs& tabs, Window& win, int index, int x, int y) {
     bool joins = win.otherWindowAt(x, y);
+    char line[96];
+    snprintf(line, sizeof line, "tab drop at %d,%d: %s", x, y, joins ? "onto another ccc window" : "into a new window");
+    trace(line);
     if (!joins && tabs.list.size() < 2) return;
     TabHandoff h;
     h.x = x;

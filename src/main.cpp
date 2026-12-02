@@ -186,8 +186,11 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
     GlyphCache glyphs;
     FontSetter setter;
     bool ready = glyphs.init();
+    trace(ready ? "render thread: glyphs ready" : "render thread: no glyphs");
     if (ready) setter.set(glyphs, font, Window::systemDpi());
+    trace("render thread: font set, waiting for the window");
     if (!go.get()) return;
+    trace("render thread: go");
     if (!ready) {
         win.alert("Cannot load a font for the terminal.");
         win.requestClose();
@@ -315,10 +318,12 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
 static int runWindow(const Options& opt) {
     // Before any thread starts or any shell is spawned: it may change the environment.
     if (!opt.adopting) Window::adoptLoginEnvironment(opt.detached);
+    trace("window: environment");
     InputQueue inputs;
     WindowSettings saved;
     bool remember = !opt.exitAfterRun && opt.shot.empty();
     if (remember) saved.load();
+    trace("window: settings loaded");
     FontChoice font{ opt.font, opt.points };
     if (!opt.fontGiven && !saved.font.empty()) font.family = saved.font;
     if (!opt.sizeGiven && saved.points > 0) font.points = std::clamp(saved.points, WindowHost::MIN_POINTS, WindowHost::MAX_POINTS);
@@ -335,9 +340,11 @@ static int runWindow(const Options& opt) {
     }
     // Declared before the renderers so it is destroyed after them: a swapchain may still talk to the display on destruction.
     Window win;
+    trace("window: window object");
     // The CPU draws the first frames: it needs no driver, so the first frame is up as soon as the window and the shell
     // are. The GPU's driver takes 150+ ms to start; it takes over once it can present. Without a GPU the CPU keeps drawing.
     std::unique_ptr<Renderer> renderer = std::make_unique<CpuRenderer>(Window::showPixels, &win);
+    trace("window: CPU renderer");
     Handover handover;
     std::promise<bool> started;
     std::shared_future<bool> go = started.get_future().share();
@@ -348,7 +355,9 @@ static int runWindow(const Options& opt) {
     // Each thread says when it ends, so quitting can stop waiting for one stuck in a driver call.
     std::promise<void> renderEnded, gpuEnded;
     std::future<void> renderDone = renderEnded.get_future(), gpuDone = gpuEnded.get_future();
+    trace("window: starting the render thread");
     os::Thread render([&] {
+        trace("render thread: start");
         renderLoop(win, tabs, renderer, handover, go, session, inputs, opt, font, quit, exitCode);
         renderEnded.set_value();
         win.renderEnded();
@@ -379,6 +388,7 @@ static int runWindow(const Options& opt) {
         handover.shown();
         requestFrame();
     };
+    trace("window: threads started");
     bool shellStarted = true;
     Session::Restored restored = remember && !opt.adopting ? Session::claimOrphans() : Session::Restored();
     if (opt.adopting) tabs.adopt(adopted, 0);
@@ -389,9 +399,10 @@ static int runWindow(const Options& opt) {
         shellStarted = !tabs.list.empty() || tabs.open(tabArgs(opt, true));
     }
     else shellStarted = tabs.open(tabArgs(opt, true));
+    trace(shellStarted ? "window: tab process started" : "window: tab process failed");
     if (remember) session.begin();
     bool created = win.create(clientW, clientH, inputs, saved);
-    trace("window created");
+    trace(created ? "window created" : "window: create failed");
     started.set_value(created && shellStarted);
     if (!created || !shellStarted) {
         stop();
@@ -400,6 +411,7 @@ static int runWindow(const Options& opt) {
         if (created) win.alert("Cannot start the shell process.");
         return 1;
     }
+    trace("window: message loop");
     win.runMessageLoop();
     stop();
     // A thread stuck in the driver (an init that never returns, a hung GPU) must not keep ccc from closing.
@@ -457,6 +469,7 @@ static int run(const std::vector<std::string>& args) {
         else if (a[0] == '/' && a.size() > 1 && strchr("cCkK?", a[1])) shellSwitch = true;
     }
     if (opt.tab) {
+        trace("tab process");
         os::ignoreConsoleInterrupts();
         TabOptions t;
         t.lineWrap = opt.lineWrap;
@@ -471,15 +484,19 @@ static int run(const std::vector<std::string>& args) {
     // A desktop launcher or systemd starts ccc with stdin on /dev/null and stdout on the journal: open the window.
     opt.detached = os::detachedStart();
     if (!windowSwitch && (shellSwitch || (os::stdRedirected() && !opt.detached))) return ccc::cliMain();
+    trace("window mode");
     os::releaseOwnConsole();
+    trace("console released");
     os::ignoreConsoleInterrupts();
     return runWindow(opt);
 }
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
+    trace("wmain");
     std::vector<std::string> args;
     for (int i = 0; i < argc; ++i) args.push_back(ccc::U(argv[i]));
+    trace(("arguments: " + std::to_string(argc)).c_str());
     return run(args);
 }
 #else

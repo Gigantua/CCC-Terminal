@@ -130,11 +130,19 @@ public:
         DWORD pid = 0;
         GetWindowThreadProcessId(target, &pid);
         HANDLE proc = target ? OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid) : nullptr;
+        char line[128];
+        snprintf(line, sizeof line, "give tab: target window %p, process %lu, opened %p (error %lu)", (void*)target, pid, (void*)proc, proc ? 0 : GetLastError());
+        trace(line);
         if (!proc) return false;
         HANDLE src[3] = { h.in, h.out, h.process.handle };
         HANDLE dst[3] = {};
         bool ok = true;
-        for (int i = 0; i < 3 && ok; ++i) ok = DuplicateHandle(GetCurrentProcess(), src[i], proc, &dst[i], 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE;
+        // A missing handle (a tab whose process could not be opened) stays missing instead of failing the move.
+        for (int i = 0; i < 3 && ok; ++i) {
+            ok = !src[i] || DuplicateHandle(GetCurrentProcess(), src[i], proc, &dst[i], 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE;
+            snprintf(line, sizeof line, "give tab: handle %d duplicated: %s (error %lu)", i, ok ? "yes" : "no", ok ? 0 : GetLastError());
+            trace(line);
+        }
         TabHandoff sent = h;
         sent.in = dst[0];
         sent.out = dst[1];
@@ -142,6 +150,8 @@ public:
         COPYDATASTRUCT cd = { HANDOFF_DATA, sizeof(sent), &sent };
         DWORD_PTR accepted = 0;
         ok = ok && SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cd), SMTO_ABORTIFHUNG, 5000, &accepted) && accepted;
+        snprintf(line, sizeof line, "give tab: sent, accepted %lu, %s", (unsigned long)accepted, ok ? "moved" : "kept here");
+        trace(line);
         if (!ok)
             for (HANDLE d : dst)
                 if (d) DuplicateHandle(proc, d, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
@@ -161,6 +171,9 @@ public:
                 return TRUE;
             wchar_t cls[8] = {};
             if (w != s->self && GetClassNameW(w, cls, 8) && !wcscmp(cls, L"ccc")) s->found = w;
+            char line[96];
+            snprintf(line, sizeof line, "window at the drop: %p, %s", (void*)w, w == s->self ? "this window" : s->found ? "a ccc window" : "not ccc");
+            trace(line);
             return FALSE;
         }, reinterpret_cast<LPARAM>(&search));
         return search.found;
@@ -619,7 +632,11 @@ private:
     }
 
     LRESULT receiveTab(const COPYDATASTRUCT* cd) {
-        if (cd->dwData != HANDOFF_DATA || cd->cbData != sizeof(TabHandoff)) return FALSE;
+        if (cd->dwData != HANDOFF_DATA || cd->cbData != sizeof(TabHandoff)) {
+            trace("tab received: not a ccc tab, or from another ccc version");
+            return FALSE;
+        }
+        trace("tab received");
         TabHandoff h;
         std::memcpy(&h, cd->lpData, sizeof h);
         POINT p = { h.x, h.y };
