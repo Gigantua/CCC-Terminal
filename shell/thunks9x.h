@@ -1041,6 +1041,287 @@ extern "C" DWORD APIENTRY WNetCancelConnection2W(LPCWSTR name, DWORD flags, BOOL
     return f ? f(thunks9x::Ansi(name), flags, force) : ERROR_NOT_SUPPORTED;
 }
 
+// --- 3. The window on 9x ---
+//
+// A window class is registered as ANSI, with a wrapper procedure in place of ccc's W procedure. The wrapper turns
+// the ANSI messages that carry text into Unicode and calls the W procedure; DefWindowProcW turns them back for
+// DefWindowProcA. GetMessageW and PeekMessageW hand out typed characters as UTF-16 (a DBCS character's two
+// WM_CHAR messages as one), and DispatchMessageW gives those to the W procedure directly. Messages that carry
+// no text (ccc's own, WM_COPYDATA for the tab handover) pass as they are.
+
+namespace thunks9x {
+
+// The W procedures of the registered classes, one wrapper each.
+inline WNDPROC volatile wideProcs[4];
+inline LRESULT fromAnsi(WNDPROC w, HWND h, UINT m, WPARAM wp, LPARAM lp);
+template <int I> LRESULT CALLBACK ansiProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return fromAnsi(wideProcs[I], h, m, wp, lp); }
+inline const WNDPROC ansiProcs[4] = { ansiProc<0>, ansiProc<1>, ansiProc<2>, ansiProc<3> };
+
+inline WNDPROC ansiProcFor(WNDPROC w) {
+    for (int i = 0; i < 4; ++i) {
+        void* p = _InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(&wideProcs[i]), reinterpret_cast<void*>(w), nullptr);
+        if (!p || p == reinterpret_cast<void*>(w)) return ansiProcs[i];
+    }
+    return nullptr;
+}
+
+// The W procedure of one of ccc's windows, or null for any other window.
+inline WNDPROC wideProcOf(HWND h) {
+    WNDPROC p = reinterpret_cast<WNDPROC>(GetWindowLongA(h, GWL_WNDPROC));
+    for (int i = 0; i < 4; ++i)
+        if (p == ansiProcs[i]) return wideProcs[i];
+    return nullptr;
+}
+
+inline bool charMessage(UINT m) { return m == WM_CHAR || m == WM_SYSCHAR || m == WM_DEADCHAR || m == WM_SYSDEADCHAR; }
+
+// WM_IME_CHAR carries a DBCS character with its lead byte in the high byte.
+inline WCHAR imeW(WPARAM wp) {
+    char s[2] = { (char)(wp >> 8), (char)wp };
+    return s[0] ? charW(s, 2) : charW(s + 1, 1);
+}
+inline WPARAM imeA(WCHAR c) {
+    char s[2];
+    return charA(c, s) == 2 ? (WPARAM)((BYTE)s[0] << 8 | (BYTE)s[1]) : (WPARAM)(BYTE)s[0];
+}
+
+// A message from GetMessageA or PeekMessageA, made Unicode. A DBCS lead byte takes its trail byte, the next
+// character message, along when the message was removed.
+inline void messageW(MSG* m, bool removed) {
+    if (m->message == WM_IME_CHAR) m->wParam = imeW(m->wParam);
+    if (!charMessage(m->message)) return;
+    char s[2] = { (char)m->wParam, 0 };
+    int n = 1;
+    MSG trail;
+    if (removed && IsDBCSLeadByte((BYTE)s[0]) && PeekMessageA(&trail, m->hwnd, m->message, m->message, PM_REMOVE)) s[1] = (char)trail.wParam, n = 2;
+    m->wParam = charW(s, n);
+}
+
+inline LRESULT fromAnsi(WNDPROC w, HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_NCCREATE:
+    case WM_CREATE: {
+        const CREATESTRUCTA* a = reinterpret_cast<const CREATESTRUCTA*>(lp);
+        bool atom = IS_INTRESOURCE(a->lpszClass);
+        Wide name(a->lpszName), cls(atom ? nullptr : a->lpszClass);
+        CREATESTRUCTW c;
+        memcpy(&c, a, sizeof c);
+        c.lpszName = name;
+        c.lpszClass = atom ? reinterpret_cast<LPCWSTR>(a->lpszClass) : static_cast<LPCWSTR>(cls);
+        return w(h, m, wp, reinterpret_cast<LPARAM>(&c));
+    }
+    case WM_SETTEXT: {
+        Wide t(reinterpret_cast<LPCSTR>(lp));
+        return w(h, m, wp, reinterpret_cast<LPARAM>(static_cast<LPCWSTR>(t)));
+    }
+    case WM_GETTEXT: {
+        if (!wp || !lp) return 0;
+        Buffer<WCHAR> b(wp);
+        if (!b.p) return 0;
+        LRESULT n = w(h, m, wp, reinterpret_cast<LPARAM>(b.p));
+        Ansi t(b.p, n > 0 ? (int)n : 0);
+        int k = t.len < (int)wp ? t.len : (int)wp - 1;
+        memcpy(reinterpret_cast<LPSTR>(lp), static_cast<LPSTR>(t), k);
+        reinterpret_cast<LPSTR>(lp)[k] = 0;
+        return k;
+    }
+    case WM_CHAR:
+    case WM_SYSCHAR:
+    case WM_DEADCHAR:
+    case WM_SYSDEADCHAR: {
+        // Characters that come here, not through GetMessageW (modal loops of menus and message boxes): a DBCS
+        // character arrives as two messages. Only the window's thread types, so one byte of memory is enough.
+        static BYTE lead;
+        BYTE b = (BYTE)wp;
+        if (!lead && IsDBCSLeadByte(b)) {
+            lead = b;
+            return 0;
+        }
+        char s[2] = { (char)(lead ? lead : b), (char)b };
+        int n = lead ? 2 : 1;
+        lead = 0;
+        return w(h, m, charW(s, n), lp);
+    }
+    case WM_IME_CHAR:
+        return w(h, m, imeW(wp), lp);
+    }
+    return w(h, m, wp, lp);
+}
+
+inline LRESULT defAnsi(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_NCCREATE:
+    case WM_CREATE: {
+        // DefWindowProc sets the window text from the CREATESTRUCT.
+        const CREATESTRUCTW* c = reinterpret_cast<const CREATESTRUCTW*>(lp);
+        bool atom = IS_INTRESOURCE(c->lpszClass);
+        Ansi name(c->lpszName), cls(atom ? nullptr : c->lpszClass);
+        CREATESTRUCTA a;
+        memcpy(&a, c, sizeof a);
+        a.lpszName = name;
+        a.lpszClass = atom ? reinterpret_cast<LPCSTR>(c->lpszClass) : static_cast<LPCSTR>(cls);
+        return DefWindowProcA(h, m, wp, reinterpret_cast<LPARAM>(&a));
+    }
+    case WM_SETTEXT: {
+        Ansi t(reinterpret_cast<LPCWSTR>(lp));
+        return DefWindowProcA(h, m, wp, reinterpret_cast<LPARAM>(static_cast<LPCSTR>(t)));
+    }
+    case WM_GETTEXT: {
+        if (!wp || !lp) return 0;
+        Buffer<char> b(wp * 2 + 1);
+        if (!b.p) return 0;
+        LRESULT n = DefWindowProcA(h, m, wp * 2 + 1, reinterpret_cast<LPARAM>(b.p));
+        return copyW(b.p, (int)n, reinterpret_cast<LPWSTR>(lp), (int)wp);
+    }
+    case WM_CHAR:
+    case WM_SYSCHAR:
+    case WM_DEADCHAR:
+    case WM_SYSDEADCHAR: {
+        char s[2];
+        int n = charA((WCHAR)wp, s);
+        if (n == 2) DefWindowProcA(h, m, (BYTE)s[0], lp);
+        return DefWindowProcA(h, m, (BYTE)s[n - 1], lp);
+    }
+    case WM_IME_CHAR:
+        return DefWindowProcA(h, m, imeA((WCHAR)wp), lp);
+    }
+    return DefWindowProcA(h, m, wp, lp);
+}
+
+}
+
+#define THUNK9X_USER(ret, name, size, params, args, ...) THUNK9X_IN("user32.dll", ret, name, size, params, args, __VA_ARGS__)
+
+THUNK9X_USER(ATOM, RegisterClassExW, 4, (const WNDCLASSEXW* w), (w), {
+    WNDPROC proc = thunks9x::ansiProcFor(w->lpfnWndProc);
+    if (!proc) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    thunks9x::Ansi menu(thunks9x::text(w->lpszMenuName)), name(thunks9x::text(w->lpszClassName));
+    WNDCLASSEXA a;
+    memcpy(&a, w, sizeof a);
+    a.cbSize = sizeof a;
+    a.lpfnWndProc = proc;
+    a.lpszMenuName = thunks9x::orId(w->lpszMenuName, menu);
+    a.lpszClassName = thunks9x::orId(w->lpszClassName, name);
+    return RegisterClassExA(&a);
+})
+
+THUNK9X_USER(ATOM, RegisterClassW, 4, (const WNDCLASSW* w), (w), {
+    WNDPROC proc = thunks9x::ansiProcFor(w->lpfnWndProc);
+    if (!proc) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    thunks9x::Ansi menu(thunks9x::text(w->lpszMenuName)), name(thunks9x::text(w->lpszClassName));
+    WNDCLASSA a;
+    memcpy(&a, w, sizeof a);
+    a.lpfnWndProc = proc;
+    a.lpszMenuName = thunks9x::orId(w->lpszMenuName, menu);
+    a.lpszClassName = thunks9x::orId(w->lpszClassName, name);
+    return RegisterClassA(&a);
+})
+
+THUNK9X_USER(HWND, CreateWindowExW, 48,
+             (DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE instance, LPVOID param),
+             (ex, cls, name, style, x, y, w, h, parent, menu, instance, param), {
+                 thunks9x::Ansi c(thunks9x::text(cls)), n(name);
+                 return CreateWindowExA(ex, thunks9x::orId(cls, c), n, style, x, y, w, h, parent, menu, instance, param);
+             })
+
+THUNK9X_USER(LRESULT, DefWindowProcW, 16, (HWND h, UINT m, WPARAM wp, LPARAM lp), (h, m, wp, lp), { return thunks9x::defAnsi(h, m, wp, lp); })
+
+THUNK9X_USER(BOOL, GetMessageW, 16, (LPMSG m, HWND h, UINT first, UINT last), (m, h, first, last), {
+    BOOL r = GetMessageA(m, h, first, last);
+    if (r > 0) thunks9x::messageW(m, true);
+    return r;
+})
+
+THUNK9X_USER(BOOL, PeekMessageW, 20, (LPMSG m, HWND h, UINT first, UINT last, UINT remove), (m, h, first, last, remove), {
+    if (!PeekMessageA(m, h, first, last, remove)) return FALSE;
+    thunks9x::messageW(m, (remove & PM_REMOVE) != 0);
+    return TRUE;
+})
+
+// Characters (already UTF-16) go to ccc's W procedure directly; another window gets them back in ANSI.
+THUNK9X_USER(LRESULT, DispatchMessageW, 4, (const MSG* m), (m), {
+    if (!thunks9x::charMessage(m->message) && m->message != WM_IME_CHAR) return DispatchMessageA(m);
+    if (WNDPROC w = thunks9x::wideProcOf(m->hwnd)) return w(m->hwnd, m->message, m->wParam, m->lParam);
+    MSG a = *m;
+    if (m->message == WM_IME_CHAR) {
+        a.wParam = thunks9x::imeA((WCHAR)m->wParam);
+        return DispatchMessageA(&a);
+    }
+    char s[2];
+    int n = thunks9x::charA((WCHAR)m->wParam, s);
+    if (n == 2) {
+        a.wParam = (BYTE)s[0];
+        DispatchMessageA(&a);
+    }
+    a.wParam = (BYTE)s[n - 1];
+    return DispatchMessageA(&a);
+})
+
+// ccc posts and sends no messages with text.
+THUNK9X_USER(BOOL, PostMessageW, 16, (HWND h, UINT m, WPARAM wp, LPARAM lp), (h, m, wp, lp), { return PostMessageA(h, m, wp, lp); })
+THUNK9X_USER(LRESULT, SendMessageTimeoutW, 28, (HWND h, UINT m, WPARAM wp, LPARAM lp, UINT flags, UINT timeout, PDWORD_PTR result),
+             (h, m, wp, lp, flags, timeout, result), { return SendMessageTimeoutA(h, m, wp, lp, flags, timeout, result); })
+
+// ccc reads and sets styles and its user data, never the window procedure.
+THUNK9X_USER(LONG, GetWindowLongW, 8, (HWND h, int i), (h, i), { return GetWindowLongA(h, i); })
+THUNK9X_USER(LONG, SetWindowLongW, 12, (HWND h, int i, LONG v), (h, i, v), { return SetWindowLongA(h, i, v); })
+
+THUNK9X_USER(BOOL, SetWindowTextW, 8, (HWND h, LPCWSTR t), (h, t), { return SetWindowTextA(h, thunks9x::Ansi(t)); })
+
+THUNK9X_USER(int, GetClassNameW, 12, (HWND h, LPWSTR buf, int size), (h, buf, size), {
+    char a[256];
+    int n = GetClassNameA(h, a, sizeof a);
+    return n ? thunks9x::copyW(a, n, buf, size) : 0;
+})
+
+THUNK9X_USER(HICON, LoadIconW, 8, (HINSTANCE i, LPCWSTR name), (i, name), {
+    thunks9x::Ansi a(thunks9x::text(name));
+    return LoadIconA(i, thunks9x::orId(name, a));
+})
+
+THUNK9X_USER(HCURSOR, LoadCursorW, 8, (HINSTANCE i, LPCWSTR name), (i, name), {
+    thunks9x::Ansi a(thunks9x::text(name));
+    return LoadCursorA(i, thunks9x::orId(name, a));
+})
+
+THUNK9X_USER(BOOL, AppendMenuW, 16, (HMENU menu, UINT flags, UINT_PTR id, LPCWSTR item), (menu, flags, id, item), {
+    bool string = !(flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR));
+    thunks9x::Ansi a(string ? item : nullptr);
+    return AppendMenuA(menu, flags, id, string ? static_cast<LPCSTR>(a) : reinterpret_cast<LPCSTR>(item));
+})
+
+// ccc asks only for numbers (SPI_GETMOUSEVANISH).
+THUNK9X_USER(BOOL, SystemParametersInfoW, 16, (UINT action, UINT n, PVOID p, UINT flags), (action, n, p, flags),
+             { return SystemParametersInfoA(action, n, p, flags); })
+
+THUNK9X_USER(BOOL, GetKeyboardLayoutNameW, 4, (LPWSTR name), (name), {
+    char a[KL_NAMELENGTH];
+    if (!GetKeyboardLayoutNameA(a)) return FALSE;
+    thunks9x::copyW(a, -1, name, KL_NAMELENGTH);
+    return TRUE;
+})
+
+THUNK9X_USER(SHORT, VkKeyScanW, 4, (WCHAR c), (c), {
+    char s[2];
+    BOOL lost = FALSE;
+    return WideCharToMultiByte(CP_ACP, 0, &c, 1, s, 2, nullptr, &lost) == 1 && !lost ? VkKeyScanA(s[0]) : (SHORT)-1;
+})
+
+// The character of MAPVK_VK_TO_CHAR in UTF-16; the dead-key bit stays.
+THUNK9X_USER(UINT, MapVirtualKeyW, 8, (UINT code, UINT type), (code, type), {
+    UINT r = MapVirtualKeyA(code, type);
+    if (type != MAPVK_VK_TO_CHAR || !(r & 0xFF)) return r;
+    char c = (char)r;
+    return (r & 0xFFFF8000u) | (thunks9x::charW(&c, 1) & 0x7FFF);
+})
+
+#undef THUNK9X_USER
 #undef THUNK9X_SHELL
 #undef THUNK9X_GDI
 #undef THUNK9X_ADVAPI
