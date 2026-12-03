@@ -406,7 +406,7 @@ inline std::string defaultComspec() { return "C:\\Windows\\System32\\cmd.exe"; }
 
 inline std::string foldName(const std::string& name) {
     std::wstring s = wide(name), u(s.size(), L'\0');
-    if (!s.empty()) winx::upperInvariant(s.data(), (int)s.size(), &u[0], (int)u.size());
+    if (s.empty() || winx::upperInvariant(s.data(), (int)s.size(), &u[0], (int)u.size()) != (int)s.size()) return name;
     return narrow(u);
 }
 

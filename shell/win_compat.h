@@ -180,10 +180,12 @@ inline int localeThousandSeparator(wchar_t* out, int size) {
     return fn ? fn(nullptr /* LOCALE_NAME_USER_DEFAULT */, LOCALE_STHOUSAND, out, size) : GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, out, size);
 }
 
+// Windows 2000 has no invariant locale (LOCALE_INVARIANT is new in XP): there the system locale's upper case.
 inline int upperInvariant(const wchar_t* s, int n, wchar_t* out, int size) {
     static const auto fn = proc<int(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, int, LPWSTR, int, void*, void*, LPARAM)>(L"kernel32.dll", "LCMapStringEx");
-    return fn ? fn(L"" /* LOCALE_NAME_INVARIANT */, LCMAP_UPPERCASE, s, n, out, size, nullptr, nullptr, 0)
-              : LCMapStringW(LOCALE_INVARIANT, LCMAP_UPPERCASE, s, n, out, size);
+    if (fn) return fn(L"" /* LOCALE_NAME_INVARIANT */, LCMAP_UPPERCASE, s, n, out, size, nullptr, nullptr, 0);
+    int r = LCMapStringW(LOCALE_INVARIANT, LCMAP_UPPERCASE, s, n, out, size);
+    return r ? r : LCMapStringW(LOCALE_SYSTEM_DEFAULT, LCMAP_UPPERCASE, s, n, out, size);
 }
 
 inline int userDate(DWORD flags, const SYSTEMTIME* t, wchar_t* out, int size) {
