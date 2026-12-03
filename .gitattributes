@@ -3,3 +3,4 @@ shell/tests/** -text
 *.ttf binary
 *.icns binary
 *.png binary
+*.ico binary

@@ -186,6 +186,9 @@
     </CustomBuild>
   </ItemGroup>
   <ItemGroup>
+    <ResourceCompile Include="ccc.rc" />
+  </ItemGroup>
+  <ItemGroup>
     <Manifest Include="ccc.manifest" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
