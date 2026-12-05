@@ -149,6 +149,15 @@ inline std::string digitGroupSeparator() {
 
 inline Handle stdHandle(int fd) { return GetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE); }
 
+inline Handle takeStdHandle(int fd) {
+    DWORD which = fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE;
+    HANDLE h = GetStdHandle(which), own = nullptr;
+    if (h && h != INVALID_HANDLE_VALUE)
+        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    SetStdHandle(which, nullptr);
+    return own;
+}
+
 inline bool isConsole(Handle h) { return GetFileType(h) == FILE_TYPE_CHAR; }
 
 inline Handle opened(HANDLE h) { return h == INVALID_HANDLE_VALUE ? NO_HANDLE : h; }

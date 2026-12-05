@@ -97,7 +97,7 @@ inline std::shared_ptr<const Bitmap> getBitmap(Unpacker& u) {
 }
 
 struct TabOptions {
-    os::Handle in = os::stdHandle(0), out = os::stdHandle(1);
+    os::Handle in = os::NO_HANDLE, out = os::NO_HANDLE;
     bool lineWrap = true;
     bool exitAfterRun = false;
     std::string run;

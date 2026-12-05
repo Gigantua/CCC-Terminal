@@ -472,6 +472,8 @@ static int run(const std::vector<std::string>& args) {
         trace("tab process");
         os::ignoreConsoleInterrupts();
         TabOptions t;
+        t.in = os::takeStdHandle(0);
+        t.out = os::takeStdHandle(1);
         t.lineWrap = opt.lineWrap;
         t.exitAfterRun = opt.exitAfterRun;
         t.run = opt.run;

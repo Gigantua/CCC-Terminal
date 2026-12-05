@@ -20,7 +20,7 @@ inline int Shell::cmdColor(const std::string& a, Ctx&) {
 
 inline int Shell::cmdCls(const std::string&, Ctx& c) {
     OutputBuffer::flushAll();
-    if (!c.out.buf && (c.out.con || c.out.h == os::stdHandle(1))) host.clear();
+    if (!c.out.buf && (c.out.con || (c.out.hasHandle() && c.out.h == os::stdHandle(1)))) host.clear();
     else c.out.write("\f");
     return 0;
 }
