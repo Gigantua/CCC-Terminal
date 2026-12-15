@@ -36,6 +36,11 @@
     <UseDebugLibraries>false</UseDebugLibraries>
     <WholeProgramOptimization>true</WholeProgramOptimization>
   </PropertyGroup>
+  <!-- With link-time code generation, ccc's own calls would import the W functions instead of taking the import pointers
+       that shell/thunks9x.h defines; one translation unit gains nothing from it. -->
+  <PropertyGroup Condition="'$(Platform)'=='Win32' And '$(Configuration)'=='Release'" Label="Configuration">
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+  </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
     <OutDir>$(ProjectDir)bin\</OutDir>
@@ -66,20 +71,12 @@
     </ClCompile>
     <Link>
       <MinimumRequiredVersion>5.01</MinimumRequiredVersion>
-      <!-- Before the system libraries: W functions go through unicows.dll on Windows 9x, straight to Windows on NT. -->
-      <!-- libunicows (2008) is not marked SafeSEH-compatible. -->
-      <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
-      <AdditionalDependencies>$(ProjectDir)obj\unicows\libunicows.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PostBuildEvent>
-      <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)tools\pe_os4.ps1" "$(TargetPath)" &amp;&amp; copy /y "$(ProjectDir)obj\unicows\unicows.dll" "$(OutDir)" &gt;nul</Command>
-      <Message>Windows 95: PE versions 4.0, unicows.dll</Message>
+      <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)tools\pe_os4.ps1" "$(TargetPath)"</Command>
+      <Message>Windows 95: PE versions 4.0</Message>
     </PostBuildEvent>
   </ItemDefinitionGroup>
-  <!-- The Windows 9x pieces (libunicows, unicows.dll) are downloaded once into obj\unicows. -->
-  <Target Name="FetchUnicows" BeforeTargets="ClCompile" Condition="'$(Platform)'=='Win32' And (!Exists('$(ProjectDir)obj\unicows\libunicows.lib') Or !Exists('$(ProjectDir)obj\unicows\unicows.dll'))">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tools\fetch_unicows.ps1&quot;" />
-  </Target>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
     <ClCompile>
       <Optimization>Disabled</Optimization>
@@ -187,6 +184,9 @@
       <Outputs>$(IntDir)%(Filename)_spv.h</Outputs>
       <Message>%(Filename).hlsl</Message>
     </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="ccc.rc" />
   </ItemGroup>
   <ItemGroup>
     <Manifest Include="ccc.manifest" />

@@ -75,6 +75,8 @@ inline bool detachedStart() {
 
 inline void releaseOwnConsole() {}
 
+inline Handle takeStdHandle(int fd) { return fd; }
+
 // An app started from Finder, the Dock or a desktop launcher gets the service manager's environment, without what
 // ~/.profile, ~/.bashrc or ~/.zshrc add (Homebrew, ~/.local/bin, ...). Ask the user's login shell for its environment once
 // and adopt it, so tabs find the same commands a terminal does. -i because many rc files return early when not interactive.

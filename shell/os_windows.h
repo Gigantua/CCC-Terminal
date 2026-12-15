@@ -149,6 +149,15 @@ inline std::string digitGroupSeparator() {
 
 inline Handle stdHandle(int fd) { return GetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE); }
 
+inline Handle takeStdHandle(int fd) {
+    DWORD which = fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE;
+    HANDLE h = GetStdHandle(which), own = nullptr;
+    if (h && h != INVALID_HANDLE_VALUE)
+        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    SetStdHandle(which, nullptr);
+    return own;
+}
+
 inline bool isConsole(Handle h) { return GetFileType(h) == FILE_TYPE_CHAR; }
 
 inline Handle opened(HANDLE h) { return h == INVALID_HANDLE_VALUE ? NO_HANDLE : h; }
@@ -406,7 +415,7 @@ inline std::string defaultComspec() { return "C:\\Windows\\System32\\cmd.exe"; }
 
 inline std::string foldName(const std::string& name) {
     std::wstring s = wide(name), u(s.size(), L'\0');
-    if (!s.empty()) winx::upperInvariant(s.data(), (int)s.size(), &u[0], (int)u.size());
+    if (s.empty() || winx::upperInvariant(s.data(), (int)s.size(), &u[0], (int)u.size()) != (int)s.size()) return name;
     return narrow(u);
 }
 

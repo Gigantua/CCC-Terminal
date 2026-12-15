@@ -24,8 +24,8 @@ inline bool giveToNewWindow(const TabHandoff& h) {
 
 inline TabHandoff adoptedHandoff(unsigned long pid, int x, int y) {
     TabHandoff h;
-    h.in = os::stdHandle(0);
-    h.out = os::stdHandle(1);
+    h.in = os::takeStdHandle(0);
+    h.out = os::takeStdHandle(1);
     h.process = os::openProcess(pid);
     h.x = x;
     h.y = y;

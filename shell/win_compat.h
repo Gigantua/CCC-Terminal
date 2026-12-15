@@ -59,18 +59,31 @@ inline HMODULE systemLibrary(const wchar_t* name) {
     return LoadLibraryW(path);
 }
 
+// True for a W function where shell/thunks9x.h takes the ANSI path: Windows 9x exports most W functions only as
+// stubs that fail, so they are not looked up there.
+inline bool wideStub(const char* name) {
+#if defined(_M_IX86)
+    return thunks9x::ansi() && name[std::strlen(name) - 1] == 'W';
+#else
+    (void)name;
+    return false;
+#endif
+}
+
 // A function of a system DLL, or null when this Windows does not have it.
 template <class F> F proc(const wchar_t* dll, const char* name) {
-    if (forceXp()) return nullptr;
+    if (forceXp() || wideStub(name)) return nullptr;
     HMODULE h = systemLibrary(dll);
     return h ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(h, name))) : nullptr;
 }
 
-// Windows 95, 98 or Me: no overlapped I/O on files and pipes, no named pipe servers, W functions through unicows.dll.
+// Windows 95, 98 or Me: no overlapped I/O on files and pipes, no named pipe servers, W functions through the
+// thunks in shell/thunks9x.h.
 inline bool win9x() { return (GetVersion() & 0x80000000) != 0; }
 
 // A function Windows XP has but Windows 95 may not. CCC_FORCE_XP_PATHS does not hide it.
 template <class F> F proc9x(const wchar_t* dll, const char* name) {
+    if (wideStub(name)) return nullptr;
     HMODULE h = systemLibrary(dll);
     return h ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(h, name))) : nullptr;
 }
@@ -167,10 +180,12 @@ inline int localeThousandSeparator(wchar_t* out, int size) {
     return fn ? fn(nullptr /* LOCALE_NAME_USER_DEFAULT */, LOCALE_STHOUSAND, out, size) : GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, out, size);
 }
 
+// Windows 2000 has no invariant locale (LOCALE_INVARIANT is new in XP): there the system locale's upper case.
 inline int upperInvariant(const wchar_t* s, int n, wchar_t* out, int size) {
     static const auto fn = proc<int(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, int, LPWSTR, int, void*, void*, LPARAM)>(L"kernel32.dll", "LCMapStringEx");
-    return fn ? fn(L"" /* LOCALE_NAME_INVARIANT */, LCMAP_UPPERCASE, s, n, out, size, nullptr, nullptr, 0)
-              : LCMapStringW(LOCALE_INVARIANT, LCMAP_UPPERCASE, s, n, out, size);
+    if (fn) return fn(L"" /* LOCALE_NAME_INVARIANT */, LCMAP_UPPERCASE, s, n, out, size, nullptr, nullptr, 0);
+    int r = LCMapStringW(LOCALE_INVARIANT, LCMAP_UPPERCASE, s, n, out, size);
+    return r ? r : LCMapStringW(LOCALE_SYSTEM_DEFAULT, LCMAP_UPPERCASE, s, n, out, size);
 }
 
 inline int userDate(DWORD flags, const SYSTEMTIME* t, wchar_t* out, int size) {

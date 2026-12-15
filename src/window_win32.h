@@ -195,7 +195,7 @@ public:
         n.hWnd = hwnd;
         n.uID = 1;
         n.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
-        n.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
+        n.hIcon = smallIcon;
         n.dwInfoFlags = NIIF_INFO | (winx::atLeast(6, 1) ? NIIF_RESPECT_QUIET_TIME : 0);
         wcsncpy_s(n.szTip, L"ccc", _TRUNCATE);
         wcsncpy_s(n.szInfoTitle, ccc::W(title.empty() ? std::string("ccc") : title).c_str(), _TRUNCATE);
@@ -276,7 +276,9 @@ public:
         wc.lpfnWndProc = procedure;
         wc.hInstance = instance;
         wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_IBEAM);
-        wc.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
+        wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+        smallIcon = (HICON)CopyImage(wc.hIcon, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_COPYFROMRESOURCE);
+        wc.hIconSm = smallIcon;
         wc.hbrBackground = backgroundBrush();
         wc.lpszClassName = L"ccc";
         RegisterClassExW(&wc);
@@ -717,6 +719,7 @@ private:
     }
 
     std::atomic<Pointer> pointer{ Pointer::Text };
+    HICON smallIcon = nullptr;
     bool trayIcon = false;
 
     void hidePointerWhileTyping(WPARAM vk) {
