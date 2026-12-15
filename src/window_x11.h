@@ -268,6 +268,9 @@ public:
 
     void requestClose() { post([this] { quitting = true; }); }
 
+    // Only Windows restarts programs after a reboot; here the tabs reopen with the next ccc.
+    static void restartAfterReboot(const std::string&) {}
+
     void setTitle(const std::string& t) { post([this, t] { applyTitle(t); }); }
 
     void bell() { post([this] { if (!focused) urgent(true); }); }

@@ -48,6 +48,12 @@ Tab keys work like a web browser: Ctrl+T (new), Ctrl+W (close), Ctrl+Shift+T (re
 Cmd+Shift+T, Cmd+1..9, Cmd+C/V, Cmd+F and Cmd+=/-; Ctrl+W there deletes the previous word. On Linux and macOS, Ctrl+V pastes at the ccc
 prompt but goes to a running program (vim, nano, bash); paste into programs with Cmd+V, Ctrl+Shift+V or Shift+Insert.
 
+Closing the window keeps its tabs: the next ccc reopens them in their folders, as it does after a crash. On Windows 10 and 11 with
+"Restart apps" on, they also come back after a reboot. Only a window whose last tab was closed or exited starts fresh.
+
+A tab that runs Claude Code can reopen its session with `claude --resume`. For that, set `ccc --claude-hook` as the command of a
+`SessionStart` and a `SessionEnd` hook in Claude Code's settings. Outside ccc the hook does nothing.
+
 ## Building
 
 The program is one translation unit (`src/main.cpp`).

@@ -183,6 +183,15 @@ public:
 
     void requestClose() { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
 
+    // Windows starts ccc again with these arguments when it restarts after an update or a reboot, if "Restart apps" (Settings,
+    // Accounts, Sign-in options) is on. Only for a shutdown: a crash or a hang is the next ccc's to recover.
+    static void restartAfterReboot(const std::string& args) {
+        using Register = HRESULT(WINAPI*)(PCWSTR, DWORD);
+        // Vista and later; on XP there is nothing to register with.
+        auto reg = (Register)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "RegisterApplicationRestart");
+        if (reg) reg(ccc::W(args).c_str(), 1 /* RESTART_NO_CRASH */ | 2 /* RESTART_NO_HANG */);
+    }
+
     void bell() {
         if (GetForegroundWindow() == hwnd) return;
         winx::flashUntilForeground(hwnd);
@@ -1054,10 +1063,7 @@ private:
             }
             break;
         case WM_CLOSE:
-            if (tabCount > 1) {
-                std::wstring text = L"Close all " + std::to_wstring(tabCount.load()) + L" tabs?";
-                if (MessageBoxW(hwnd, text.c_str(), L"ccc", MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1) != IDOK) return 0;
-            }
+            // No question: the tabs reopen with the next ccc (session.h).
             if (fullscreen) { closedPlacement = placement; closedValid = true; }
             else closedValid = GetWindowPlacement(hwnd, &closedPlacement) != FALSE;
             ShowWindow(hwnd, SW_HIDE);

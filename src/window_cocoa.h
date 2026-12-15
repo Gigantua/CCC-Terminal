@@ -257,6 +257,9 @@ public:
 
     void runMessageLoop() { [NSApp run]; }
 
+    // macOS reopens windows after a restart by itself (when asked to); the tabs reopen with the next ccc.
+    static void restartAfterReboot(const std::string&) {}
+
     void requestClose() {
         post([] {
             [NSApp stop:nil];
