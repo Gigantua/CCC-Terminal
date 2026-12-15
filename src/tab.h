@@ -179,6 +179,8 @@ private:
     double scriptStart = 0;
     std::vector<std::string> warmCommands, typed;
     bool settled = false, warmEnded = false;
+    enum class Typing { Nothing, Text, Enter } typing = Typing::Nothing;
+    double typedAt = 0;
     double changedAt = 0;
     uint64_t frames = 0, scriptFrames = 0, scriptLines = 0;
 
@@ -226,18 +228,24 @@ private:
     void loop() {
         while (!quit) {
             int animation = term.frame.nextFrameMs;
-            waitForChange(false, (std::min)(animation >= 0 ? (unsigned)animation : NO_LIMIT, opt.warm && !settled ? 100u : NO_LIMIT));
+            waitForChange(false, (std::min)(animation >= 0 ? (unsigned)animation : NO_LIMIT, typing != Typing::Nothing ? 20u : opt.warm && !settled ? 100u : NO_LIMIT));
             if (animation >= 0) contentChanged = true;
             if (quit) break;
             if (parkRequested.exchange(false)) park();
             std::vector<InputEvent> events;
-            std::vector<std::string> lines;
             int w, h;
             bool ready;
             {
                 std::lock_guard<std::mutex> l(m);
-                events.swap(inputs);
-                if (sized && measured) lines.swap(typed);
+                if (!typed.empty() || typing != Typing::Nothing) {
+                    // The keys wait until the program has taken the line that comes first.
+                    auto keys = std::stable_partition(inputs.begin(), inputs.end(), [](const InputEvent& e) {
+                        return e.kind != InputEvent::Key && e.kind != InputEvent::Char && e.kind != InputEvent::Text;
+                    });
+                    events.assign(inputs.begin(), keys);
+                    inputs.erase(inputs.begin(), keys);
+                }
+                else events.swap(inputs);
                 if (metricsChanged) {
                     term.metrics = metrics;
                     term.barWidth = barWidth;
@@ -265,11 +273,6 @@ private:
                 for (const InputEvent& e : events) term.handle(e);
                 contentChanged = true;
             }
-            for (const std::string& l : lines) {
-                term.layout(w, h);
-                term.typeLine(l);
-                contentChanged = true;
-            }
             sendRequests();
             if (credit && contentChanged.exchange(false)) {
                 term.layout(w, h);
@@ -283,6 +286,7 @@ private:
             }
             stepScript();
             if (opt.warm && !settled) settle();
+            if (opt.warm && settled) typeLines();
         }
     }
 
@@ -316,14 +320,46 @@ private:
         if (!dir.empty() && cwd != dir) { cwd = dir; Packet p(Msg::Cwd); p.put(cwd); channel.send(p); }
     }
 
+    // Types the lines the window sent. The Enter waits until the program has drawn the text, and the user's keys until it
+    // has drawn what the Enter did: a program that reads all of it at once takes it for one paste.
+    void typeLines() {
+        constexpr double QUIET = 0.06, AT_LATEST = 1;
+        double now = secondsNow();
+        bool reacted = changedAt > typedAt && now - changedAt >= QUIET;
+        if (typing != Typing::Nothing && !reacted && now - typedAt < AT_LATEST) return;
+        if (typing == Typing::Text) {
+            typing = Typing::Enter;
+            typedAt = now;
+            term.pressEnter();
+            return;
+        }
+        std::string line;
+        {
+            std::lock_guard<std::mutex> l(m);
+            if (typed.empty()) {
+                if (typing != Typing::Nothing) { typing = Typing::Nothing; wakeFrame(); }
+                return;
+            }
+            line = typed.front();
+            typed.erase(typed.begin());
+        }
+        typing = Typing::Text;
+        typedAt = now;
+        term.typeToProgram(line);
+        wakeFrame();
+    }
+
     // The program is ready when it has drawn and then been quiet for a while.
     void settle() {
-        constexpr double QUIET = 1, AT_LATEST = 20;
+        constexpr double QUIET = 1, QUIET_IN_USE = 0.3, AT_LATEST = 20;
+        bool inUse;
+        { std::lock_guard<std::mutex> l(m); inUse = !typed.empty(); }
         double now = secondsNow();
-        if (script != RUNNING || !term.programRunning() || (now - changedAt < QUIET && now - scriptStart < AT_LATEST)) return;
+        if (script != RUNNING || !term.programRunning() || (now - changedAt < (inUse ? QUIET_IN_USE : QUIET) && now - scriptStart < AT_LATEST)) return;
         settled = true;
         Packet p(Msg::Settled);
         channel.send(p);
+        wakeFrame();
     }
 
     void stepScript() {
