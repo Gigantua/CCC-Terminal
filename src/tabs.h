@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include "session.h"
 #include "strip.h"
 #include "tab.h"
 
@@ -34,13 +35,16 @@ public:
     std::atomic<bool> active{ false }, activity{ false }, exited{ false };
     std::atomic<int> exitCode{ 0 }, progressState{ 0 }, progressValue{ 0 };
 
-    bool start(const std::string& args, const std::string& dir) {
+    // claude: the Claude Code session the tab reopens, kept as the tab's until Claude Code's hook reports one.
+    bool start(const std::string& args, const std::string& dir, const std::string& claude = std::string()) {
         os::Handle childIn, childOut;
         if (!os::createPipe(childIn, channel.out, 1 << 16)) return false;
         if (!os::createPipe(channel.in, childOut, 1 << 20)) { os::close(childIn); return false; }
+        claudeHint = claude;
         os::Spawn s;
         s.exe = os::selfPath();
         s.cmdline = quoteArg(s.exe) + " --tab" + args;
+        if (!claude.empty()) s.cmdline += " --run " + quoteArg("claude --resume " + claude);
         s.dir = dir;
         cwdText = dir;
         s.in = childIn;
@@ -123,6 +127,23 @@ public:
     std::string title() { std::lock_guard<std::mutex> l(m); return titleText; }
     std::string cwd() { std::lock_guard<std::mutex> l(m); return cwdText; }
 
+    // The Claude Code session running in the tab, or empty. Reads the hook's file at most once a second.
+    std::string claude() {
+        double now = secondsNow();
+        if (now < claudeCheckedAt + 1) return claudeText;
+        claudeCheckedAt = now;
+        // The tab process's pid is its CCC_TAB, so a tab moved to another window keeps its session.
+        std::filesystem::path f = Session::claudeFile(std::to_string(os::processId(process)));
+        std::error_code ec;
+        if (!f.empty() && std::filesystem::exists(f, ec)) {
+            claudeText = Session::readText(f);
+            claudeHint.clear();
+            claudeSeen = true;
+        }
+        else claudeText = claudeSeen ? std::string() : claudeHint;
+        return claudeText;
+    }
+
     TabRequests takeRequests() { std::lock_guard<std::mutex> l(m); return std::exchange(requests, TabRequests()); }
 
 private:
@@ -136,6 +157,9 @@ private:
     std::string titleText = "ccc", cwdText;
     TabRequests requests;
     BitmapCache bitmaps;
+    std::string claudeHint, claudeText;
+    double claudeCheckedAt = -10;
+    bool claudeSeen = false;
 
     void readLoop() {
         Msg kind;
@@ -204,9 +228,9 @@ public:
 
     bool open(const std::string& args) { return open(args, current() ? current()->cwd() : std::string(), (int)list.size()); }
 
-    bool open(const std::string& args, const std::string& dir, int index) {
+    bool open(const std::string& args, const std::string& dir, int index, const std::string& claude = std::string()) {
         auto t = std::make_unique<Tab>();
-        if (!t->start(args, dir)) return false;
+        if (!t->start(args, dir, claude)) return false;
         insert(std::move(t), index);
         return true;
     }
@@ -348,9 +372,9 @@ public:
         for (auto& t : list) t->size(w, h);
     }
 
-    std::vector<std::string> folders() {
-        std::vector<std::string> out;
-        for (auto& t : list) out.push_back(t->cwd());
+    std::vector<SessionTab> sessionTabs() {
+        std::vector<SessionTab> out;
+        for (auto& t : list) out.push_back({ t->cwd(), t->claude() });
         return out;
     }
 

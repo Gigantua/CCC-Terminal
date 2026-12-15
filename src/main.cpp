@@ -16,7 +16,7 @@ struct Options {
     bool vsync = true, exitAfterRun = false, lineWrap = true, fontGiven = false, sizeGiven = false, tab = false, adopting = false, detached = false;
     std::string run, font, shot;
     float points = 12;
-    unsigned long adoptPid = 0;
+    unsigned long adoptPid = 0, restorePid = 0;
     int adoptX = 0, adoptY = 0;
 };
 
@@ -244,7 +244,7 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         serveRequests(tabs, win, inputs, font, fontDirty);
         tabs.reap(exitCode);
         if (tabs.list.empty()) { win.tabCount = 0; win.requestClose(); break; }
-        session.save(tabs.folders(), tabs.active);
+        session.save(tabs.sessionTabs(), tabs.active);
         unsigned dpi = win.dpi;
         if (dpi != appliedDpi) { appliedDpi = dpi; fontDirty = true; }
         if (fontDirty) applyFont(font, glyphs, setter, gpu, tabs, win, dpi);
@@ -329,6 +329,9 @@ static int runWindow(const Options& opt) {
     if (!opt.sizeGiven && saved.points > 0) font.points = std::clamp(saved.points, WindowHost::MIN_POINTS, WindowHost::MAX_POINTS);
     float pixels = font.points * Window::systemDpi() / 72.0f;
     int clientW = (int)(100 * pixels * 0.55f), clientH = (int)(30 * pixels * 1.3f);
+    Session::Restored restored = remember && !opt.adopting ? Session::claimOrphans(opt.restorePid) : Session::Restored();
+    // Restarted by Windows after a reboot for a window whose tabs another ccc already reopened.
+    if (opt.restorePid && restored.tabs.empty()) return 0;
     TabHandoff adopted;
     if (opt.adopting) {
         adopted = adoptedHandoff(opt.adoptPid, opt.adoptX, opt.adoptY);
@@ -390,17 +393,16 @@ static int runWindow(const Options& opt) {
     };
     trace("window: threads started");
     bool shellStarted = true;
-    Session::Restored restored = remember && !opt.adopting ? Session::claimOrphans() : Session::Restored();
     if (opt.adopting) tabs.adopt(adopted, 0);
-    else if (!restored.folders.empty()) {
-        for (const std::string& folder : restored.folders)
-            if (!tabs.open(tabArgs(opt, true), folder, -1)) tabs.open(tabArgs(opt, true), std::string(), -1);
+    else if (!restored.tabs.empty()) {
+        for (const SessionTab& t : restored.tabs)
+            if (!tabs.open(tabArgs(opt, true), t.folder, -1, t.claude)) tabs.open(tabArgs(opt, true), std::string(), -1);
         tabs.select(restored.active);
         shellStarted = !tabs.list.empty() || tabs.open(tabArgs(opt, true));
     }
     else shellStarted = tabs.open(tabArgs(opt, true));
     trace(shellStarted ? "window: tab process started" : "window: tab process failed");
-    if (remember) session.begin();
+    if (remember && session.begin()) Window::restartAfterReboot("--restore " + std::to_string(Session::processId()));
     bool created = win.create(clientW, clientH, inputs, saved);
     trace(created ? "window created" : "window: create failed");
     started.set_value(created && shellStarted);
@@ -429,10 +431,12 @@ static int runWindow(const Options& opt) {
     renderer.reset();
     handover.take();
     savePlacement();
+    // Closed with tabs (the X, Alt+F4): they reopen with the next ccc. The last tab ended or moved away: nothing to reopen.
+    if (tabs.list.empty()) session.end();
+    else session.keep();
     tabs.closeAll();
     tabs.list.clear();
     tabs.closed.clear();
-    session.end();
     if (gpuStuck) quitNow(exitCode);
     return exitCode;
 }
@@ -454,6 +458,8 @@ static int run(const std::vector<std::string>& args) {
         else if (a == "--nowrap") { opt.lineWrap = false; windowSwitch = true; }
         else if (a == "--shot") { opt.shot = next(); windowSwitch = true; }
         else if (a == "--tab") opt.tab = true;
+        else if (a == "--restore") { opt.restorePid = strtoul(next().c_str(), nullptr, 10); windowSwitch = true; }
+        else if (a == "--claude-hook") return Session::claudeHook();
         else if (a == "--adopt") {
             opt.adoptPid = strtoul(next().c_str(), nullptr, 10);
             opt.adoptX = atoi(next().c_str());
@@ -471,6 +477,16 @@ static int run(const std::vector<std::string>& args) {
     if (opt.tab) {
         trace("tab process");
         os::ignoreConsoleInterrupts();
+        // CCC_TAB: the tab, for Claude Code's hook (ccc --claude-hook) in the programs it runs. A file a killed tab with
+        // the same pid left behind is not this tab's.
+        std::string tabId = std::to_string(Session::processId());
+        std::error_code ec;
+        std::filesystem::remove(Session::claudeFile(tabId), ec);
+#ifdef _WIN32
+        _putenv_s("CCC_TAB", tabId.c_str());
+#else
+        setenv("CCC_TAB", tabId.c_str(), 1);
+#endif
         TabOptions t;
         t.in = os::takeStdHandle(0);
         t.out = os::takeStdHandle(1);
