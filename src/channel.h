@@ -8,7 +8,7 @@
 #include <vector>
 #include "../shell/os.h"
 
-enum class Msg : uint32_t { Input, Size, Metrics, Ready, Close, Frame, Title, Font, Resize, Print, Exit, Cwd, Bell, Progress, Detach, Detached, Attach, Notify, Image, ImageDrop, ClipboardSet, ClipboardGet, Open };
+enum class Msg : uint32_t { Input, Size, Metrics, Ready, Close, Frame, Title, Font, Resize, Print, Exit, Cwd, Bell, Progress, Detach, Detached, Attach, Notify, Image, ImageDrop, ClipboardSet, ClipboardGet, Open, Warm, WarmEnd, Settled, Use, WarmList };
 
 class Packet {
 public:

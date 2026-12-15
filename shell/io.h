@@ -71,6 +71,8 @@ struct Host {
     virtual bool resizeScreen(int cols, int rows) { (void)cols; (void)rows; return false; }
     virtual void setInsertMode(bool insert) { (void)insert; }
     virtual ConsoleServer* server() { return nullptr; }
+    // Runs a command that already waits in the background (src/usersettings.h), or returns false: start it as usual.
+    virtual bool runWarm(const std::string& command, int& code) { (void)command; (void)code; return false; }
 };
 
 inline void pumpToConsole(os::Handle from, Console& con, const os::Process* writer) {

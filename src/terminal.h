@@ -70,6 +70,9 @@ public:
 
     bool idleAtPrompt() const { return shell && shell->atPrompt && host.waiting && host.child == os::NO_HANDLE; }
 
+    bool programRunning() const { return consoleLive(); }
+    int errorlevel() const { return shell ? shell->errorlevel : 0; }
+
     std::string directory() {
         {
             std::lock_guard<std::mutex> l(dirMutex);
@@ -77,6 +80,21 @@ public:
             if (!programDir.empty()) return programDir;
         }
         return os::currentDirectory();
+    }
+
+    // Types a line into the running program: pasted, so that no completion menu takes the Enter.
+    void typeLine(const std::string& text) {
+        InputEvent paste{ InputEvent::Text };
+        paste.text = text;
+        handle(paste);
+        InputEvent enter{ InputEvent::Key };
+        enter.value = VK_RETURN;
+        enter.ch = enter.base = enter.shifted = '\r';
+        enter.scan = 28;
+        handle(enter);
+        enter.release = true;
+        enter.ch = 0;
+        handle(enter);
     }
 
     void submitLine(const std::string& text) {

@@ -19,7 +19,8 @@ struct WindowSettings {
 #else
         const char* config = std::getenv("XDG_CONFIG_HOME");
         const char* home = std::getenv("HOME");
-        std::filesystem::path base = config ? std::filesystem::path(config) : home ? std::filesystem::path(home) / ".config" : std::filesystem::path();
+        // The XDG rule: an empty or relative XDG_CONFIG_HOME does not count.
+        std::filesystem::path base = config && *config == '/' ? std::filesystem::path(config) : home ? std::filesystem::path(home) / ".config" : std::filesystem::path();
         return base.empty() ? base : base / "ccc" / "window.txt";
 #endif
     }

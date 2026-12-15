@@ -166,6 +166,7 @@
     <ClInclude Include="src\screen.h" />
     <ClInclude Include="src\selection.h" />
     <ClInclude Include="src\settings.h" />
+    <ClInclude Include="src\usersettings.h" />
     <ClInclude Include="src\strip.h" />
     <ClInclude Include="src\tab.h" />
     <ClInclude Include="src\tabs.h" />

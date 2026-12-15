@@ -13,7 +13,7 @@
 #include <memory>
 
 struct Options {
-    bool vsync = true, exitAfterRun = false, lineWrap = true, fontGiven = false, sizeGiven = false, tab = false, adopting = false, detached = false;
+    bool vsync = true, exitAfterRun = false, lineWrap = true, fontGiven = false, sizeGiven = false, tab = false, warm = false, adopting = false, detached = false;
     std::string run, font, shot;
     float points = 12;
     unsigned long adoptPid = 0, restorePid = 0;
@@ -80,7 +80,8 @@ static void handleTabEvent(const InputEvent& e, Tabs& tabs, const Options& opt, 
 }
 
 static void serveRequests(Tabs& tabs, Window& win, InputQueue& inputs, FontChoice& font, bool& fontDirty) {
-    for (auto& t : tabs.list) {
+    for (int i = 0; i < (int)tabs.list.size(); ++i) {
+        auto& t = tabs.list[i];
         TabRequests r = t->takeRequests();
         if (r.font) {
             if (!r.family.empty()) font.family = r.family;
@@ -95,6 +96,7 @@ static void serveRequests(Tabs& tabs, Window& win, InputQueue& inputs, FontChoic
         for (auto& n : r.notifications) win.notify(n.first, n.second);
         if (r.cols > 0 && r.rows > 0 && t.get() == tabs.current())
             win.resizeClient(r.cols * win.cellW + win.scrollbarWidth, r.rows * win.cellH + win.strip().height);
+        if (!r.warm.empty()) tabs.cover(i, r.warm);
     }
 }
 
@@ -196,6 +198,12 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         win.requestClose();
         return;
     }
+    bool settingsValid = true;
+    if (!opt.exitAfterRun && opt.shot.empty()) {
+        UserSettings user = UserSettings::load();
+        settingsValid = user.valid;
+        tabs.setWarm(user.prewarm);
+    }
     unsigned appliedDpi = 0;
     bool blinking = true, firstFrame = true;
     std::string shownTitle;
@@ -243,6 +251,8 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         bool fontDirty = false;
         serveRequests(tabs, win, inputs, font, fontDirty);
         tabs.reap(exitCode);
+        // After the first frame: the window and its shell come first.
+        if (!firstFrame) tabs.keepWarm(tabArgs(opt, false));
         if (tabs.list.empty()) { win.tabCount = 0; win.requestClose(); break; }
         session.save(tabs.sessionTabs(), tabs.active);
         unsigned dpi = win.dpi;
@@ -301,6 +311,8 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         if (firstFrame) {
             firstFrame = false;
             trace("first frame shown");
+            wakeFrame();
+            if (!settingsValid) win.notify("ccc", ".usersettings is not valid JSON and is ignored.");
             win.activate();
             handover.shown();
         }
@@ -458,6 +470,7 @@ static int run(const std::vector<std::string>& args) {
         else if (a == "--nowrap") { opt.lineWrap = false; windowSwitch = true; }
         else if (a == "--shot") { opt.shot = next(); windowSwitch = true; }
         else if (a == "--tab") opt.tab = true;
+        else if (a == "--warm") { opt.warm = true; opt.run = next(); }
         else if (a == "--restore") { opt.restorePid = strtoul(next().c_str(), nullptr, 10); windowSwitch = true; }
         else if (a == "--claude-hook") return Session::claudeHook();
         else if (a == "--adopt") {
@@ -493,6 +506,7 @@ static int run(const std::vector<std::string>& args) {
         t.lineWrap = opt.lineWrap;
         t.exitAfterRun = opt.exitAfterRun;
         t.run = opt.run;
+        t.warm = opt.warm;
         // Ends without destructors: the console server's thread serves console programs for the life of the process
         // and would otherwise run on into the freed server. Everything the window needs was sent before run returns.
         int code = (new TabProcess)->run(t);

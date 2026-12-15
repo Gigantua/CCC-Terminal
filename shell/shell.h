@@ -39,6 +39,7 @@ public:
     Source stdinSource() { return Source{ host.console() ? os::NO_HANDLE : os::stdHandle(0) }; }
 
     int run() {
+        startEnv = programEnvironment();
         for (;;) {
             if (echoOn) stdoutSink().write("\r\n" + prompt());
             std::string line;
@@ -51,7 +52,8 @@ public:
                 terminatingBatch = false;
                 for (const std::string& part : expandMacro(line)) {
                     showRunningTitle(part);
-                    runLine(part, nullptr);
+                    // A program in the background has the environment this shell started with: after a change, start a new one.
+                    if (programEnvironment() != startEnv || !host.runWarm(trim(part), errorlevel)) runLine(part, nullptr);
                     unwind = Unwind::None;
                 }
                 restoreTitle();
@@ -117,7 +119,14 @@ private:
         bool shared = out == err || (os::isConsole(out) && os::isConsole(err));
         if (!shared) errBuffer = std::make_unique<OutputBuffer>(nullptr, err);
     }
-    os::EnvList startupEnv;
+    os::EnvList startupEnv, startEnv;
+    // Without the hidden "=C:" folders, which change with every cd.
+    os::EnvList programEnvironment() {
+        env.sync();
+        os::EnvList list = os::environment();
+        list.erase(std::remove_if(list.begin(), list.end(), [](const std::string& e) { return e[0] == '='; }), list.end());
+        return list;
+    }
     std::vector<os::Process> children;
     void checkInterrupt() { if (interrupted.load(std::memory_order_relaxed)) throw Interrupt(); }
 
