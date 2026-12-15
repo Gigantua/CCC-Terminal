@@ -54,6 +54,26 @@ Closing the window keeps its tabs: the next ccc reopens them in their folders, a
 A tab that runs Claude Code can reopen its session with `claude --resume`. For that, set `ccc --claude-hook` as the command of a
 `SessionStart` and a `SessionEnd` hook in Claude Code's settings. Outside ccc the hook does nothing.
 
+## Background programs
+
+ccc can keep slow programs running in the background, so that typing their name shows them at once. List them in `.usersettings`, a
+JSON file in `%APPDATA%\ccc` (Linux and macOS: `~/.config/ccc`): the command, and the line typed into the program when you use it.
+`{dir}` is the tab's folder.
+
+```json
+{
+  "prewarm": {
+    "cmd": "cd /d \"{dir}\"",
+    "powershell": "cd \"{dir}\"",
+    "claude": "/cd {dir}"
+  }
+}
+```
+
+Each window starts its own set after its first frame and replaces a program when a tab takes it. When the program ends, the tab is
+back at its prompt. A command with arguments, one that is not ready yet, or one typed after the tab's environment changed starts as
+usual. ccc reads the file when a window opens.
+
 ## Building
 
 The program is one translation unit (`src/main.cpp`).

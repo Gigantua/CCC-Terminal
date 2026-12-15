@@ -100,6 +100,8 @@ struct TabOptions {
     os::Handle in = os::NO_HANDLE, out = os::NO_HANDLE;
     bool lineWrap = true;
     bool exitAfterRun = false;
+    // A tab in the background that runs a command and waits until a visible tab uses it.
+    bool warm = false;
     std::string run;
 };
 
@@ -133,12 +135,23 @@ public:
         };
         term.onExit = [this] { quit = true; wakeFrame(); };
         term.onCloseKey = [this] { parkRequested = true; wakeFrame(); };
+        // Only what the window listed: a window of an older ccc lists nothing and would not answer.
+        if (!o.warm) term.host.askWarm = [this](const std::string& command) {
+            {
+                std::lock_guard<std::mutex> l(m);
+                if (std::none_of(warmCommands.begin(), warmCommands.end(), [&](const std::string& w) { return ccc::ieq(w, command); })) return false;
+            }
+            Packet p(Msg::Warm);
+            p.put(command);
+            return channel.send(p);
+        };
         os::Thread([this] { readLoop(); }).detach();
         term.start();
         loop();
+        int warmCode = term.exitCode;
         term.stop();
         Packet p(Msg::Exit);
-        p.put((int32_t)term.exitCode);
+        p.put((int32_t)(warmEnded ? warmCode : term.exitCode.load()));
         channel.send(p);
         return term.exitCode;
     }
@@ -164,6 +177,9 @@ private:
     std::unordered_set<uint64_t> sentBitmaps;
     enum Script { WAITING_FOR_SHELL, RUNNING, DONE } script = WAITING_FOR_SHELL;
     double scriptStart = 0;
+    std::vector<std::string> warmCommands, typed;
+    bool settled = false, warmEnded = false;
+    double changedAt = 0;
     uint64_t frames = 0, scriptFrames = 0, scriptLines = 0;
 
     void readLoop() {
@@ -186,7 +202,14 @@ private:
             case Msg::Ready: credit = true; wakeFrame(); break;
             case Msg::Close: quit = true; wakeFrame(); break;
             case Msg::Detach: park(); break;
-            case Msg::Attach: channel.resume(); credit = true; attached = true; sentBitmaps.clear(); requestFrame(); break;
+            case Msg::WarmEnd: { bool ran = u.get<bool>(); term.host.answerWarm(ran, u.get<int32_t>()); break; }
+            case Msg::WarmList:
+                warmCommands.resize(u.get<uint32_t>());
+                for (std::string& w : warmCommands) w = u.text<std::string>();
+                break;
+            case Msg::Use: typed.push_back(u.text<std::string>()); wakeFrame(); break;
+            // A window that never saw the question cannot answer it.
+            case Msg::Attach: warmCommands.clear(); term.host.answerWarm(false, 0); channel.resume(); credit = true; attached = true; sentBitmaps.clear(); requestFrame(); break;
             default: break;
             }
         }
@@ -203,16 +226,18 @@ private:
     void loop() {
         while (!quit) {
             int animation = term.frame.nextFrameMs;
-            waitForChange(false, animation >= 0 ? (unsigned)animation : NO_LIMIT);
+            waitForChange(false, (std::min)(animation >= 0 ? (unsigned)animation : NO_LIMIT, opt.warm && !settled ? 100u : NO_LIMIT));
             if (animation >= 0) contentChanged = true;
             if (quit) break;
             if (parkRequested.exchange(false)) park();
             std::vector<InputEvent> events;
+            std::vector<std::string> lines;
             int w, h;
             bool ready;
             {
                 std::lock_guard<std::mutex> l(m);
                 events.swap(inputs);
+                if (sized && measured) lines.swap(typed);
                 if (metricsChanged) {
                     term.metrics = metrics;
                     term.barWidth = barWidth;
@@ -240,6 +265,11 @@ private:
                 for (const InputEvent& e : events) term.handle(e);
                 contentChanged = true;
             }
+            for (const std::string& l : lines) {
+                term.layout(w, h);
+                term.typeLine(l);
+                contentChanged = true;
+            }
             sendRequests();
             if (credit && contentChanged.exchange(false)) {
                 term.layout(w, h);
@@ -249,8 +279,10 @@ private:
                 credit = false;
                 if (!channel.send(p)) break;
                 ++frames;
+                changedAt = secondsNow();
             }
             stepScript();
+            if (opt.warm && !settled) settle();
         }
     }
 
@@ -284,6 +316,16 @@ private:
         if (!dir.empty() && cwd != dir) { cwd = dir; Packet p(Msg::Cwd); p.put(cwd); channel.send(p); }
     }
 
+    // The program is ready when it has drawn and then been quiet for a while.
+    void settle() {
+        constexpr double QUIET = 1, AT_LATEST = 20;
+        double now = secondsNow();
+        if (script != RUNNING || !term.programRunning() || (now - changedAt < QUIET && now - scriptStart < AT_LATEST)) return;
+        settled = true;
+        Packet p(Msg::Settled);
+        channel.send(p);
+    }
+
     void stepScript() {
         if (opt.run.empty() || script == DONE) return;
         if (script == WAITING_FOR_SHELL && term.idleAtPrompt()) {
@@ -295,12 +337,13 @@ private:
             return;
         }
         if (script == RUNNING && term.host.linesTaken >= scriptLines && term.idleAtPrompt()) {
+            script = DONE;
+            if (opt.warm) { term.exitCode = term.errorlevel(); warmEnded = quit = true; return; }
             char line[128];
             snprintf(line, sizeof(line), "%.2f ms, %llu frames\r\n", (secondsNow() - scriptStart) * 1000.0, (unsigned long long)(frames - scriptFrames));
             Packet p(Msg::Print);
             p.put(std::string(line));
             channel.send(p);
-            script = DONE;
             if (opt.exitAfterRun) quit = true;
         }
     }

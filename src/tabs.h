@@ -3,6 +3,7 @@
 #include "session.h"
 #include "strip.h"
 #include "tab.h"
+#include "usersettings.h"
 
 inline std::string quoteArg(const std::string& a) {
     if (!a.empty() && a.find_first_of(" \t\"") == std::string::npos) return a;
@@ -27,12 +28,16 @@ struct TabRequests {
     float points = 0;
     int cols = 0, rows = 0;
     std::vector<std::string> prints;
+    // A command typed in the tab that may wait in the background.
+    std::string warm;
 };
 
 class Tab {
 public:
     screen::View shown;
-    std::atomic<bool> active{ false }, activity{ false }, exited{ false };
+    std::atomic<bool> active{ false }, activity{ false }, exited{ false }, settled{ false };
+    // This tab's program came from the background and covers the tab it was typed in, which returns when the program ends.
+    std::unique_ptr<Tab> under;
     std::atomic<int> exitCode{ 0 }, progressState{ 0 }, progressValue{ 0 };
 
     // claude: the Claude Code session the tab reopens, kept as the tab's until Claude Code's hook reports one.
@@ -101,7 +106,22 @@ public:
         os::closeProcess(process);
     }
 
-    void close() { Packet p(Msg::Close); channel.send(p); }
+    void close() {
+        Packet p(Msg::Close);
+        channel.send(p);
+        if (under) under->close();
+    }
+    // The commands that wait in the background, which the tab may ask for.
+    void offerWarm(const std::vector<std::string>& commands) {
+        Packet p(Msg::WarmList);
+        p.put((uint32_t)commands.size());
+        for (const std::string& c : commands) p.put(c);
+        channel.send(p);
+    }
+    // Types a line into the program running in the tab.
+    void use(const std::string& line) { Packet p(Msg::Use); p.put(line); channel.send(p); }
+    // The answer to the tab's Warm request: the program ran and ended, or there is none and the tab starts it itself.
+    void warmEnd(bool ran, int code) { Packet p(Msg::WarmEnd); p.put(ran).put((int32_t)code); channel.send(p); }
     void park() { Packet p(Msg::Detach); channel.send(p); }
     void focus(bool on) { input({ InputEvent::Focus, on ? 1 : 0 }); }
     void input(const InputEvent& e) { Packet p(Msg::Input); putInput(p, e); channel.send(p); }
@@ -125,7 +145,7 @@ public:
     }
 
     std::string title() { std::lock_guard<std::mutex> l(m); return titleText; }
-    std::string cwd() { std::lock_guard<std::mutex> l(m); return cwdText; }
+    std::string cwd() { if (under) return under->cwd(); std::lock_guard<std::mutex> l(m); return cwdText; }
 
     // The Claude Code session running in the tab, or empty. Reads the hook's file at most once a second.
     std::string claude() {
@@ -191,6 +211,8 @@ private:
                 case Msg::ImageDrop: bitmaps.erase(u.get<uint64_t>()); break;
                 case Msg::ClipboardSet: requests.clipboardSet = true; requests.clipboard = u.text<std::string>(); break;
                 case Msg::ClipboardGet: requests.clipboardWanted = true; break;
+                case Msg::Warm: requests.warm = u.text<std::string>(); break;
+                case Msg::Settled: settled = true; break;
                 case Msg::Open: requests.opens.push_back(u.text<std::string>()); break;
                 default: break;
                 }
@@ -218,6 +240,45 @@ inline void endInBackground(std::unique_ptr<Tab> t) {
 
 class Tabs {
 public:
+    // Starts the user's background commands, and each one again after a tab took it.
+    void keepWarm(const std::string& args) {
+        for (Spare& s : spares) {
+            if (s.tab && s.tab->exited) {
+                // Ended before it was ready (not found, or it does not wait for input): no second try.
+                s.off = !s.tab->settled;
+                endInBackground(std::move(s.tab));
+            }
+            if (!s.tab && !s.off) {
+                s.tab = std::make_unique<Tab>();
+                if (!s.tab->start(args + " --warm " + quoteArg(s.command), homeFolder())) { s.tab.reset(); s.off = true; continue; }
+                fit(*s.tab);
+            }
+            if (s.tab) s.tab->takeView();
+        }
+    }
+
+    void setWarm(const std::vector<std::pair<std::string, std::string>>& commands) {
+        for (auto& [command, line] : commands) spares.push_back({ command, line });
+        for (auto& t : list) offer(*t);
+    }
+
+    // Puts the background command in the place of the tab it was typed in, or tells the tab to start it itself.
+    void cover(int i, const std::string& command) {
+        for (Spare& s : spares) {
+            if (!ccc::ieq(s.command, command) || !s.tab || !s.tab->settled || s.tab->exited) continue;
+            std::string line = s.line, dir = list[i]->cwd();
+            for (size_t at = 0; (at = line.find("{dir}", at)) != std::string::npos; at += dir.size()) line.replace(at, 5, dir);
+            std::unique_ptr<Tab> t = std::move(s.tab);
+            t->takeRequests();
+            if (!line.empty()) t->use(line);
+            std::unique_ptr<Tab> covered = std::move(list[i]);
+            replace(i, std::move(t), covered.get());
+            list[i]->under = std::move(covered);
+            return;
+        }
+        list[i]->warmEnd(false, 0);
+    }
+
     static constexpr int MAX_CLOSED = 10, MAX_PARKED = 5;
     static constexpr double PARK_SECONDS = 15;
     std::vector<std::unique_ptr<Tab>> list;
@@ -261,8 +322,7 @@ public:
     }
 
     void insert(std::unique_ptr<Tab> t, int index) {
-        if (hasMetrics) t->metrics(metrics, barWidth, family, points);
-        if (width > 0) t->size(width, height);
+        fit(*t);
         index = index < 0 || index > (int)list.size() ? (int)list.size() : index;
         if (index <= active && !list.empty()) ++active;
         list.insert(list.begin() + index, std::move(t));
@@ -271,6 +331,7 @@ public:
 
     bool take(int i, TabHandoff& h) {
         if (i < 0 || i >= (int)list.size() || !list[i]->detach(h)) return false;
+        if (list[i]->under) { uncover(i, 0); return true; }
         list[i]->active = false;
         list.erase(list.begin() + i);
         if (active > i || active >= (int)list.size()) active = (std::max)(0, active - 1);
@@ -314,6 +375,8 @@ public:
         for (auto& t : list) t->close();
         for (auto& c : closed)
             if (c.live) c.live->close();
+        for (Spare& s : spares)
+            if (s.tab) s.tab->close();
     }
 
     bool reap(int& lastExitCode) {
@@ -321,6 +384,7 @@ public:
         for (int i = (int)list.size() - 1; i >= 0; --i) {
             bool parked = list[i]->parked();
             if (!parked && !list[i]->exited) continue;
+            if (!parked && list[i]->under) { uncover(i, list[i]->exitCode); continue; }
             if (!parked) lastExitCode = list[i]->exitCode;
             list[i]->active = false;
             ClosedTab c{ nullptr, list[i]->cwd(), i, secondsNow() };
@@ -363,6 +427,8 @@ public:
         points = pts;
         hasMetrics = true;
         for (auto& t : list) t->metrics(m, bar, fam, pts);
+        for (Spare& s : spares)
+            if (s.tab) s.tab->metrics(m, bar, fam, pts);
     }
 
     void broadcastSize(int w, int h) {
@@ -370,6 +436,8 @@ public:
         width = w;
         height = h;
         for (auto& t : list) t->size(w, h);
+        for (Spare& s : spares)
+            if (s.tab) s.tab->size(w, h);
     }
 
     std::vector<SessionTab> sessionTabs() {
@@ -385,6 +453,56 @@ public:
     }
 
 private:
+    struct Spare {
+        std::string command, line;
+        std::unique_ptr<Tab> tab;
+        bool off = false;
+    };
+    std::vector<Spare> spares;
+
+    static std::string homeFolder() {
+        for (const std::string& e : os::environment())
+#ifdef _WIN32
+            if (ccc::ieq(e.substr(0, 12), "USERPROFILE=")) return e.substr(12);
+#else
+            if (e.rfind("HOME=", 0) == 0) return e.substr(5);
+#endif
+        return std::string();
+    }
+
+    void offer(Tab& t) {
+        std::vector<std::string> commands;
+        for (Spare& s : spares) commands.push_back(s.command);
+        if (!commands.empty()) t.offerWarm(commands);
+    }
+
+    // The window's font, size and background commands, for a tab that is new to it.
+    void fit(Tab& t) {
+        offer(t);
+        if (hasMetrics) t.metrics(metrics, barWidth, family, points);
+        if (width > 0) t.size(width, height);
+    }
+
+    void replace(int i, std::unique_ptr<Tab> t, Tab* old) {
+        list[i] = std::move(t);
+        bool front = i == active;
+        if (old) old->active = false;
+        list[i]->active = front;
+        list[i]->activity = false;
+        if (!front || !focused) return;
+        if (old) old->focus(false);
+        list[i]->focus(true);
+    }
+
+    void uncover(int i, int code) {
+        std::unique_ptr<Tab> over = std::move(list[i]);
+        std::unique_ptr<Tab> t = std::move(over->under);
+        fit(*t);
+        t->warmEnd(true, code);
+        replace(i, std::move(t), nullptr);
+        endInBackground(std::move(over));
+    }
+
     FontMetrics metrics;
     int barWidth = 12;
     std::string family;

@@ -55,6 +55,29 @@ struct WindowHost : ccc::Host {
         return true;
     }
 
+    // Asks the window for a command that waits in the background. The window shows it in this tab's place until it ends.
+    std::function<bool(const std::string&)> askWarm;
+    bool runWarm(const std::string& command, int& code) override {
+        if (!askWarm) return false;
+        { std::lock_guard<std::mutex> lock(m); warm = Warm::Asked; }
+        bool asked = askWarm(command);
+        std::unique_lock<std::mutex> lock(m);
+        if (asked) cv.wait(lock, [&] { return warm != Warm::Asked || closed; });
+        bool ran = warm == Warm::Ran || (asked && closed);
+        if (warm == Warm::Ran) code = warmCode;
+        warm = Warm::None;
+        return ran;
+    }
+    void answerWarm(bool ran, int code) {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            if (warm != Warm::Asked) return;
+            warm = ran ? Warm::Ran : Warm::None;
+            warmCode = code;
+        }
+        cv.notify_all();
+    }
+
     void waitKey() override { readKey(os::WAIT_FOREVER); }
 
     std::string windowTitle() override { std::lock_guard<std::mutex> l(titleMutex); return title; }
@@ -166,6 +189,8 @@ struct WindowHost : ccc::Host {
     int lineWrapState() override { return con.lineWrap ? 1 : 0; }
 
 private:
+    enum class Warm { None, Asked, Ran } warm = Warm::None;
+    int warmCode = 0;
     std::mutex historyMutex;
     std::vector<std::string> historyLines;
     std::atomic<int> requestedCols{ 0 }, requestedRows{ 0 };
