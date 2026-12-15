@@ -71,8 +71,8 @@ JSON file in `%APPDATA%\ccc` (Linux and macOS: `~/.config/ccc`): the command, an
 ```
 
 Each window starts its own set after its first frame and replaces a program when a tab takes it. When the program ends, the tab is
-back at its prompt. A command with arguments, one that is not ready yet, or one typed after the tab's environment changed starts as
-usual. ccc reads the file when a window opens.
+back at its prompt. One that still loads is shown as well, and gets its line when it is ready. A command with arguments, or one typed
+after the tab's environment changed, starts as usual. ccc reads the file when a window opens.
 
 ## Building
 

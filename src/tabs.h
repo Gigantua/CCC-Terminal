@@ -262,10 +262,11 @@ public:
         for (auto& t : list) offer(*t);
     }
 
-    // Puts the background command in the place of the tab it was typed in, or tells the tab to start it itself.
+    // Puts the background command in the place of the tab it was typed in, also while it still loads, or tells the tab to
+    // start it itself.
     void cover(int i, const std::string& command) {
         for (Spare& s : spares) {
-            if (!ccc::ieq(s.command, command) || !s.tab || !s.tab->settled || s.tab->exited) continue;
+            if (!ccc::ieq(s.command, command) || !s.tab || s.tab->exited) continue;
             std::string line = s.line, dir = list[i]->cwd();
             for (size_t at = 0; (at = line.find("{dir}", at)) != std::string::npos; at += dir.size()) line.replace(at, 5, dir);
             std::unique_ptr<Tab> t = std::move(s.tab);
@@ -331,7 +332,7 @@ public:
 
     bool take(int i, TabHandoff& h) {
         if (i < 0 || i >= (int)list.size() || !list[i]->detach(h)) return false;
-        if (list[i]->under) { uncover(i, 0); return true; }
+        if (list[i]->under) { list[i]->settled = true; uncover(i, 0); return true; }
         list[i]->active = false;
         list.erase(list.begin() + i);
         if (active > i || active >= (int)list.size()) active = (std::max)(0, active - 1);
@@ -498,7 +499,8 @@ private:
         std::unique_ptr<Tab> over = std::move(list[i]);
         std::unique_ptr<Tab> t = std::move(over->under);
         fit(*t);
-        t->warmEnd(true, code);
+        // Ended while it loaded: the tab starts it itself and shows what it says.
+        t->warmEnd(over->settled, code);
         replace(i, std::move(t), nullptr);
         endInBackground(std::move(over));
     }

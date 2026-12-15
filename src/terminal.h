@@ -82,11 +82,14 @@ public:
         return os::currentDirectory();
     }
 
-    // Types a line into the running program: pasted, so that no completion menu takes the Enter.
-    void typeLine(const std::string& text) {
+    // Types into the running program: pasted, so that no completion menu takes part of it.
+    void typeToProgram(const std::string& text) {
         InputEvent paste{ InputEvent::Text };
         paste.text = text;
         handle(paste);
+    }
+
+    void pressEnter() {
         InputEvent enter{ InputEvent::Key };
         enter.value = VK_RETURN;
         enter.ch = enter.base = enter.shifted = '\r';
