@@ -48,7 +48,7 @@ inline int Shell::cmdCall(const std::string& args0, Ctx& c) {
         size_t w = 0;
         while (w < text.size() && isAsciiAlpha(text[w])) ++w;
         char next = w < text.size() ? text[w] : 0;
-        if (w && findBuiltin(text.data(), w) && (next == 0 || isDelim(next) || strchr(".:(/\\[]+\"", next))) return exec(n.get(), c);
+        if (w && calledBuiltin(text.data(), w, next)) return exec(n.get(), c);
         size_t e = tokenEnd(text);
         std::string path = resolve(text.substr(0, e));
         if (isBatchExtension(upperExtension(path))) {

@@ -19,6 +19,7 @@
 #include "keys.h"
 #include "pacing.h"
 #include "../shell/pointer.h"
+#include "autostart.h"
 #include "settings.h"
 #include <thread>
 #include "strip.h"
@@ -127,6 +128,13 @@ public:
 
     bool giveTab(const TabHandoff& h) {
         HWND target = cccWindowAt({ h.x, h.y });
+        if (!handOver(target, h)) return false;
+        SetForegroundWindow(target);
+        return true;
+    }
+
+    // Moves a tab into the process of a window, which takes it with WM_COPYDATA.
+    static bool handOver(HWND target, const TabHandoff& h, UINT sendFlags = SMTO_ABORTIFHUNG) {
         DWORD pid = 0;
         GetWindowThreadProcessId(target, &pid);
         HANDLE proc = target ? OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid) : nullptr;
@@ -149,14 +157,13 @@ public:
         sent.process.handle = dst[2];
         COPYDATASTRUCT cd = { HANDOFF_DATA, sizeof(sent), &sent };
         DWORD_PTR accepted = 0;
-        ok = ok && SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cd), SMTO_ABORTIFHUNG, 5000, &accepted) && accepted;
+        ok = ok && SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cd), sendFlags, 5000, &accepted) && accepted;
         snprintf(line, sizeof line, "give tab: sent, accepted %lu, %s", (unsigned long)accepted, ok ? "moved" : "kept here");
         trace(line);
         if (!ok)
             for (HANDLE d : dst)
                 if (d) DuplicateHandle(proc, d, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
         CloseHandle(proc);
-        if (ok) SetForegroundWindow(target);
         return ok;
     }
 
@@ -866,6 +873,10 @@ private:
             requestFrame();
             post({ InputEvent::Focus, msg == WM_SETFOCUS ? 1 : 0 });
             break;
+        case autostart::WM_SETTINGS_CHANGED:
+            userSettingsChanged = true;
+            requestFrame();
+            return 0;
         case WM_PROGRESS:
             showProgress((int)wp, (int)lp);
             return 0;

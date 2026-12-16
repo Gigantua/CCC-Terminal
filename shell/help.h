@@ -1599,6 +1599,26 @@ LINEWRAP [ON | OFF]
 
 Type LINEWRAP without a parameter to display the current setting.
 )HELP" },
+        { "SETTINGS", R"HELP(Displays or changes the settings of ccc.
+
+SETTINGS
+SETTINGS AUTOSTART ON | OFF
+SETTINGS ADD command [line]
+SETTINGS REMOVE command
+
+  AUTOSTART  Starts a hidden ccc when you log in. It keeps the background
+             programs running, so that typing one shows it at once.
+  ADD        Adds a background program, or changes its line.
+  REMOVE     Removes a background program.
+  command    What you type to start the program. Put it in quotes if it has
+             spaces.
+  line       What ccc types into the program when you use it. {dir} is the
+             folder of the tab.
+
+Examples:
+  SETTINGS ADD powershell cd "{dir}"
+  SETTINGS AUTOSTART ON
+)HELP" },
         { "VOL", R"HELP(Displays the disk volume label and serial number, if they exist.
 
 VOL [drive:]

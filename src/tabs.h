@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <memory>
 #include "session.h"
 #include "strip.h"
@@ -240,17 +241,30 @@ inline void endInBackground(std::unique_ptr<Tab> t) {
 
 class Tabs {
 public:
+    // Set while the hidden ccc (background.h) keeps the background commands for every window: takes one from it.
+    std::function<bool(const std::string&, TabHandoff&)> fromBackground;
+
     // Starts the user's background commands, and each one again after a tab took it.
     void keepWarm(const std::string& args) {
+        if (fromBackground) {
+            for (Spare& s : spares) endInBackground(std::move(s.tab));
+            return;
+        }
         for (Spare& s : spares) {
             if (s.tab && s.tab->exited) {
                 // Ended before it was ready (not found, or it does not wait for input): no second try.
                 s.off = !s.tab->settled;
+                trace(("background program ended: " + s.command).c_str());
                 endInBackground(std::move(s.tab));
             }
             if (!s.tab && !s.off) {
                 s.tab = std::make_unique<Tab>();
-                if (!s.tab->start(args + " --warm " + quoteArg(s.command), homeFolder())) { s.tab.reset(); s.off = true; continue; }
+                if (!s.tab->start(args + " --warm " + quoteArg(s.command), homeFolder())) {
+                    trace(("background program does not start: " + s.command).c_str());
+                    s.tab.reset();
+                    s.off = true;
+                    continue;
+                }
                 fit(*s.tab);
             }
             if (s.tab) s.tab->takeView();
@@ -258,15 +272,41 @@ public:
     }
 
     void setWarm(const std::vector<std::pair<std::string, std::string>>& commands) {
-        for (auto& [command, line] : commands) spares.push_back({ command, line });
+        std::vector<Spare> old = std::exchange(spares, {});
+        for (auto& [command, line] : commands) {
+            spares.push_back({ command, line });
+            // One that runs already stays.
+            for (Spare& o : old)
+                if (o.tab && ccc::ieq(o.command, command)) spares.back().tab = std::move(o.tab);
+        }
+        for (Spare& o : old) endInBackground(std::move(o.tab));
         for (auto& t : list) offer(*t);
+    }
+
+    // For the hidden ccc: gives a background command away to a window.
+    bool giveWarm(const std::string& command, TabHandoff& h) {
+        for (Spare& s : spares) {
+            if (!ccc::ieq(s.command, command) || !s.tab || s.tab->exited || !s.tab->detach(h)) continue;
+            s.tab.reset();
+            return true;
+        }
+        return false;
     }
 
     // Puts the background command in the place of the tab it was typed in, also while it still loads, or tells the tab to
     // start it itself.
     void cover(int i, const std::string& command) {
         for (Spare& s : spares) {
-            if (!ccc::ieq(s.command, command) || !s.tab || s.tab->exited) continue;
+            if (!ccc::ieq(s.command, command)) continue;
+            if (fromBackground) {
+                TabHandoff h;
+                // The hidden ccc has gone or was replaced: look for it again, and else keep them here.
+                if (!fromBackground(command, h)) { userSettingsChanged = true; break; }
+                s.tab = std::make_unique<Tab>();
+                s.tab->adopt(h);
+                fit(*s.tab);
+            }
+            if (!s.tab || s.tab->exited) break;
             std::string line = s.line, dir = list[i]->cwd();
             for (size_t at = 0; (at = line.find("{dir}", at)) != std::string::npos; at += dir.size()) line.replace(at, 5, dir);
             std::unique_ptr<Tab> t = std::move(s.tab);
@@ -460,6 +500,7 @@ private:
         bool off = false;
     };
     std::vector<Spare> spares;
+    bool offered = false;
 
     static std::string homeFolder() {
         for (const std::string& e : os::environment())
@@ -474,7 +515,9 @@ private:
     void offer(Tab& t) {
         std::vector<std::string> commands;
         for (Spare& s : spares) commands.push_back(s.command);
-        if (!commands.empty()) t.offerWarm(commands);
+        // An empty list only to take back an earlier one.
+        if (!commands.empty() || offered) t.offerWarm(commands);
+        offered |= !commands.empty();
     }
 
     // The window's font, size and background commands, for a tab that is new to it.

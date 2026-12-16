@@ -276,8 +276,7 @@ inline int Shell::command(const std::string& text, Ctx& c, Node* n) {
             for (auto& a : splitArgs(text.substr(j)))
                 if (a == "/?") { c.out.write(crlf(help->second)); return 0; }
     }
-    const BuiltinInfo* info = findBuiltin(text.data() + i, j - i);
-    if (info && (next == 0 || isDelim(next) || strchr(".:(/\\[]+\"", next))) {
+    if (const BuiltinInfo* info = calledBuiltin(text.data() + i, j - i, next)) {
         if (info->fn == &Shell::cmdEcho && next && !isDelim(next)) {
             c.out.line(text.data() + j + 1, text.size() - j - 1);
             return 0;

@@ -157,6 +157,13 @@ inline int Shell::cmdLinewrap(const std::string& args, Ctx& c) {
     return 0;
 }
 
+inline int Shell::cmdSettings(const std::string& args, Ctx& c) {
+    std::string text;
+    bool ok = settings && settings(args, text);
+    (ok ? c.out : c.err).write(crlf(text));
+    return ok ? 0 : 1;
+}
+
 inline int Shell::cmdDate(const std::string& a, Ctx& c) { return dateTime(a, c, true); }
 
 inline int Shell::cmdTime(const std::string& a, Ctx& c) { return dateTime(a, c, false); }

@@ -145,9 +145,15 @@
     <ClInclude Include="shell\util.h" />
     <ClInclude Include="shell\vt.h" />
     <ClInclude Include="shell\win_compat.h" />
+    <ClInclude Include="src\autostart.h" />
+    <ClInclude Include="src\autostart_posix.h" />
+    <ClInclude Include="src\background.h" />
+    <ClInclude Include="src\background_posix.h" />
+    <ClInclude Include="src\background_win32.h" />
     <ClInclude Include="src\boxdraw.h" />
     <ClInclude Include="src\channel.h" />
     <ClInclude Include="src\clipboard.h" />
+    <ClInclude Include="src\environment_id.h" />
     <ClInclude Include="src\folders.h" />
     <ClInclude Include="src\glyphs.h" />
     <ClInclude Include="src\dwrite_compat.h" />
@@ -166,6 +172,7 @@
     <ClInclude Include="src\screen.h" />
     <ClInclude Include="src\selection.h" />
     <ClInclude Include="src\settings.h" />
+    <ClInclude Include="src\settings_command.h" />
     <ClInclude Include="src\usersettings.h" />
     <ClInclude Include="src\strip.h" />
     <ClInclude Include="src\tab.h" />
