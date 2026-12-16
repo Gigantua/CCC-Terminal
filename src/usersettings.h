@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -8,29 +9,52 @@
 #include "../shell/util.h"
 #include "settings.h"
 
-// The settings the user writes by hand: .usersettings next to window.txt, as JSON. All of it is optional.
+// Read them (again) at the next chance: at the start, and when the SETTINGS command or the hidden ccc says so.
+inline std::atomic<bool> userSettingsChanged{ true };
+
+// The user's settings, written by hand or by the SETTINGS command: .usersettings next to window.txt, as JSON. All of it is
+// optional.
 //   { "prewarm": { "powershell": "cd \"{dir}\"" } }
 // prewarm: commands kept running in the background, each with the line typed into it when it is used ({dir}: the tab's folder).
 struct UserSettings {
     std::vector<std::pair<std::string, std::string>> prewarm;
+    // Keys this ccc does not know, with their JSON: kept when it writes the file.
+    std::vector<std::pair<std::string, std::string>> others;
     bool valid = true;
+    // False: the file is there but cannot be read now. It is then not written either.
+    bool readable = true;
 
     static std::filesystem::path path() {
         std::filesystem::path p = WindowSettings::path();
+#ifdef _WIN32
+        // Windows 95 sets no APPDATA.
+        const char* windows = std::getenv("windir");
+        if (p.empty() && windows) p = std::filesystem::path(windows) / "Application Data" / "ccc" / "window.txt";
+#endif
         return p.empty() ? p : p.parent_path() / ".usersettings";
     }
 
     static UserSettings load() {
         UserSettings s;
         std::ifstream in(path(), std::ios::binary);
-        if (!in) return s;
+        if (!in) {
+            std::error_code ec;
+            s.readable = std::filesystem::status(path(), ec).type() == std::filesystem::file_type::not_found;
+            return s;
+        }
         std::stringstream all;
         all << in.rdbuf();
         std::string text = all.str();
         if (text.rfind("\xEF\xBB\xBF", 0) == 0) text.erase(0, 3);
         Json j{ text };
         s.valid = j.members([&](const std::string& key) {
-            if (key != "prewarm") return j.skip();
+            if (key != "prewarm") {
+                j.peek();
+                size_t from = j.at;
+                if (!j.skip()) return false;
+                s.others.push_back({ key, text.substr(from, j.at - from) });
+                return true;
+            }
             return j.members([&](const std::string& command) {
                 std::string line;
                 if (!j.string(line)) return false;
@@ -38,11 +62,59 @@ struct UserSettings {
                 return true;
             });
         }) && j.atEnd();
-        if (!s.valid) s.prewarm.clear();
+        if (!s.valid) { s.prewarm.clear(); s.others.clear(); }
         return s;
     }
 
+    // Through a second file, so that a failed write leaves the old one. A file that is not valid JSON stays as
+    // .usersettings.old.
+    bool save() const {
+        std::filesystem::path to = path();
+        if (to.empty() || !readable) return false;
+        std::error_code ec;
+        // A link (into a folder of dotfiles, say) stays one.
+        if (std::filesystem::is_symlink(to, ec)) {
+            std::filesystem::path target = std::filesystem::canonical(to, ec);
+            if (ec) return false;
+            to = target;
+        }
+        std::filesystem::path tmp = to, old = to;
+        tmp += ".tmp";
+        old += ".old";
+        std::filesystem::create_directories(to.parent_path(), ec);
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << "{\n  \"prewarm\": {";
+        const char* separator = "\n";
+        for (auto& [command, line] : prewarm) {
+            out << separator << "    " << quoted(command) << ": " << quoted(line);
+            separator = ",\n";
+        }
+        out << (prewarm.empty() ? "}" : "\n  }");
+        for (auto& [key, json] : others) out << ",\n  " << quoted(key) << ": " << json;
+        out << "\n}\n";
+        out.close();
+        if (!out) return false;
+#ifndef _WIN32
+        std::filesystem::file_status before = std::filesystem::status(to, ec);
+        if (std::filesystem::exists(before)) std::filesystem::permissions(tmp, before.permissions(), ec);
+#endif
+        if (!valid) std::filesystem::rename(to, old, ec);
+        std::filesystem::rename(tmp, to, ec);
+        return !ec;
+    }
+
 private:
+    static std::string quoted(const std::string& s) {
+        std::string out = "\"";
+        for (char c : s) {
+            char code[8];
+            if ((unsigned char)c < 0x20) { snprintf(code, sizeof code, "\\u%04x", c); out += code; continue; }
+            if (c == '"' || c == '\\') out += '\\';
+            out += c;
+        }
+        return out + "\"";
+    }
+
     struct Json {
         const std::string& s;
         size_t at = 0;

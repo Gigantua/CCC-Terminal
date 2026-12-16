@@ -153,6 +153,20 @@ public:
 
     static unsigned systemDpi() { return 96; }
 
+    // For the hidden ccc: a connection to the display, to end with the session.
+    static bool watchSession(int& fd) {
+        sessionDisplay = XOpenDisplay(nullptr);
+        if (!sessionDisplay) return false;
+        XSetIOErrorHandler([](Display*) -> int { _exit(0); });
+        fd = ConnectionNumber(sessionDisplay);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        return true;
+    }
+    static void sessionEvents() {
+        XEvent e;
+        while (XPending(sessionDisplay)) XNextEvent(sessionDisplay, &e);
+    }
+
     static void allowForeground(unsigned long) {}
 
     Menu menuView() { std::lock_guard<std::mutex> l(menuMutex); return menu; }
@@ -305,6 +319,7 @@ public:
     }
 
 private:
+    static inline Display* sessionDisplay = nullptr;
     struct Atoms {
         Atom deleteWindow, motifHints, netName, utf8, netState, maxVert, maxHorz, fullscreenState, moveResize, clipboard, targets, transfer, hidden;
         Atom dndAware, dndEnter, dndPosition, dndStatus, dndDrop, dndFinished, dndSelection, dndCopy, uriList, drop, tabSocketAtom, netIcon, netPid;

@@ -230,6 +230,13 @@ public:
         }
     }
 
+    // The SETTINGS command (src/settings_command.h): what to print, and false if it failed.
+    static inline bool (*settings)(const std::string& args, std::string& text) = nullptr;
+
+    // Brings the variables set so far into the process's environment.
+    void syncEnvironment() { env.sync(); }
+    void setVariable(const std::string& name, const std::string& value) { env.set(name, &value); }
+
     void setUnicodeOutput(bool on) {
         unicodeOutput = on;
         if (host.console()) return;
@@ -378,6 +385,7 @@ private:
             { "TIME", { &Shell::cmdTime, Reset::Always } }, { "VER", { &Shell::cmdVer, Reset::Never } },
             { "VOL", { &Shell::cmdVol, Reset::Never } }, { "VERIFY", { &Shell::cmdVerify, Reset::Never } },
             { "FONT", { &Shell::cmdFont, Reset::Never } }, { "LINEWRAP", { &Shell::cmdLinewrap, Reset::Never } },
+            { "SETTINGS", { &Shell::cmdSettings, Reset::Always } },
             { "MORE", { &Shell::cmdMore, Reset::Always } }, { "TIMEOUT", { &Shell::cmdTimeout, Reset::Always } },
             { "CHOICE", { &Shell::cmdChoice, Reset::Never } }, { "CHCP", { &Shell::cmdChcp, Reset::Always } },
             { "MODE", { &Shell::cmdMode, Reset::Always } }, { "DOSKEY", { &Shell::cmdDoskey, Reset::Never } },
@@ -400,6 +408,15 @@ private:
             if (!table[h].second) return nullptr;
             if (table[h].first == key) return table[h].second;
         }
+    }
+
+    // The builtin that the first len letters at name call, with the character after them. SETTINGS is not one of cmd.exe's:
+    // "settings.bat" and "settings\run" are programs, and so is a "settings" that a batch file finds.
+    const BuiltinInfo* calledBuiltin(const char* name, size_t len, char next) {
+        const BuiltinInfo* info = findBuiltin(name, len);
+        if (!info || !(next == 0 || isDelim(next) || strchr(".:(/\\[]+\"", next))) return nullptr;
+        if (info->fn == &Shell::cmdSettings && ((next && !isDelim(next)) || (batch() && !resolve(std::string(name, len)).empty()))) return nullptr;
+        return info;
     }
 
     int command(const std::string& text, Ctx& c, Node* n = nullptr);
@@ -604,6 +621,7 @@ private:
     int cmdMode(const std::string& args, Ctx& c);
     int cmdDoskey(const std::string& args, Ctx& c);
     int cmdLinewrap(const std::string& args, Ctx& c);
+    int cmdSettings(const std::string& args, Ctx& c);
     bool consoleToolsBuiltIn() { return host.console() || !os::CONSOLE_TOOLS_EXTERNAL; }
 
 public:

@@ -56,23 +56,38 @@ A tab that runs Claude Code can reopen its session with `claude --resume`. For t
 
 ## Background programs
 
-ccc can keep slow programs running in the background, so that typing their name shows them at once. List them in `.usersettings`, a
-JSON file in `%APPDATA%\ccc` (Linux and macOS: `~/.config/ccc`): the command, and the line typed into the program when you use it.
-`{dir}` is the tab's folder.
+ccc can keep slow programs running in the background, so that typing their name shows them at once. The `settings` command lists them
+and changes the list:
+
+```
+settings                                show all settings
+settings add powershell cd "{dir}"      keep powershell ready; type this line into it when it is used
+settings add claude /cd {dir}
+settings remove powershell
+settings autostart on                   start them at login
+```
+
+`{dir}` is the tab's folder. Put a command with spaces in quotes.
+
+`settings autostart on` starts a hidden ccc when you log in (Windows 2000 and later, Linux, macOS). It keeps one set of the programs for
+all windows, so they are ready before you open the first one. Window managers such as sway and i3 do not read `~/.config/autostart`: add
+`exec ccc --background` to their configuration.
+
+Without the hidden ccc, each window starts its own set after its first frame. So does a window that cannot use the hidden one's: one
+run as administrator, or with other environment variables than the login's (from a developer prompt, for example). A program that a tab
+takes is replaced. When the program ends, the tab is back at its prompt. One that still loads is shown as well, and gets its line when
+it is ready. A command with arguments, or one typed after the tab's environment changed, starts as usual.
+
+The list is in `.usersettings`, a JSON file in `%APPDATA%\ccc` (Linux and macOS: `~/.config/ccc`), which you can also edit by hand:
 
 ```json
 {
   "prewarm": {
-    "cmd": "cd /d \"{dir}\"",
     "powershell": "cd \"{dir}\"",
     "claude": "/cd {dir}"
   }
 }
 ```
-
-Each window starts its own set after its first frame and replaces a program when a tab takes it. When the program ends, the tab is
-back at its prompt. One that still loads is shown as well, and gets its line when it is ready. A command with arguments, or one typed
-after the tab's environment changed, starts as usual. ccc reads the file when a window opens.
 
 ## Building
 

@@ -9,11 +9,13 @@
 #include "tabs.h"
 #include "window.h"
 #include "handoff.h"
+#include "background.h"
+#include "settings_command.h"
 #include <future>
 #include <memory>
 
 struct Options {
-    bool vsync = true, exitAfterRun = false, lineWrap = true, fontGiven = false, sizeGiven = false, tab = false, warm = false, adopting = false, detached = false;
+    bool vsync = true, exitAfterRun = false, lineWrap = true, fontGiven = false, sizeGiven = false, tab = false, warm = false, background = false, adopting = false, detached = false;
     std::string run, font, shot;
     float points = 12;
     unsigned long adoptPid = 0, restorePid = 0;
@@ -198,12 +200,7 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         win.requestClose();
         return;
     }
-    bool settingsValid = true;
-    if (!opt.exitAfterRun && opt.shot.empty()) {
-        UserSettings user = UserSettings::load();
-        settingsValid = user.valid;
-        tabs.setWarm(user.prewarm);
-    }
+    bool warm = !opt.exitAfterRun && opt.shot.empty(), opening = true;
     unsigned appliedDpi = 0;
     bool blinking = true, firstFrame = true;
     std::string shownTitle;
@@ -252,7 +249,19 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         serveRequests(tabs, win, inputs, font, fontDirty);
         tabs.reap(exitCode);
         // After the first frame: the window and its shell come first.
-        if (!firstFrame) tabs.keepWarm(tabArgs(opt, false));
+        if (warm && !firstFrame) {
+            if (autostart::announced()) userSettingsChanged = true;
+            if (userSettingsChanged.exchange(false)) {
+                UserSettings user = UserSettings::load();
+                if (!user.valid) win.notify("ccc", ".usersettings is not valid JSON and is ignored.");
+                bool shared = opt.lineWrap && background::usable(std::exchange(opening, false));
+                trace(shared ? "background programs: from the hidden ccc" : "background programs: from this window");
+                tabs.fromBackground = nullptr;
+                if (shared) tabs.fromBackground = background::take;
+                tabs.setWarm(user.prewarm);
+            }
+            tabs.keepWarm(tabArgs(opt, false));
+        }
         if (tabs.list.empty()) { win.tabCount = 0; win.requestClose(); break; }
         session.save(tabs.sessionTabs(), tabs.active);
         unsigned dpi = win.dpi;
@@ -312,7 +321,6 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
             firstFrame = false;
             trace("first frame shown");
             wakeFrame();
-            if (!settingsValid) win.notify("ccc", ".usersettings is not valid JSON and is ignored.");
             win.activate();
             handover.shown();
         }
@@ -325,6 +333,38 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         blinking = (focused && view.highlight.cursorRow >= 0) || view.frame.blinking;
     }
     current->waitIdle();
+}
+
+// ccc --background: no window, only the user's background programs, for every window to take (background.h).
+static int runBackground() {
+    background::Server server;
+    if (!server.claim()) return 0;
+    WindowSettings saved;
+    saved.load();
+    unsigned dpi = Window::systemDpi();
+    // In the size of the last window, so that a program seldom has to redraw when a window takes it.
+    {
+        GlyphCache glyphs;
+        FontSetter setter;
+        FontChoice font{ saved.font, saved.points > 0 ? std::clamp(saved.points, WindowHost::MIN_POINTS, WindowHost::MAX_POINTS) : 12 };
+        if (!glyphs.init() || !setter.set(glyphs, font, dpi)) return 1;
+        const FontMetrics& m = glyphs.metrics();
+        int bar = Strip::scaled(12, dpi), w = 100 * m.cellW + bar, h = 30 * m.cellH;
+        if (saved.hasRect) {
+            w = saved.rect.right - saved.rect.left;
+            h = saved.rect.bottom - saved.rect.top;
+#ifdef _WIN32
+            RECT frame = {};
+            winx::adjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, 0, dpi);
+            w -= frame.right - frame.left;
+            h -= frame.bottom;
+#endif
+            h -= Strip::make(w, dpi, m.cellW, m.cellH, 1).height;
+        }
+        server.tabs.broadcastMetrics(m, bar, glyphs.family(), font.points);
+        server.tabs.broadcastSize((std::max)(w, 20 * m.cellW), (std::max)(h, 5 * m.cellH));
+    }
+    return server.run();
 }
 
 static int runWindow(const Options& opt) {
@@ -456,6 +496,7 @@ static int runWindow(const Options& opt) {
 
 static int run(const std::vector<std::string>& args) {
     trace("main");
+    ccc::Shell::settings = settingsCommand;
     bool windowSwitch = false, shellSwitch = false;
     Options opt;
     for (size_t i = 1; i < args.size(); ++i) {
@@ -472,6 +513,7 @@ static int run(const std::vector<std::string>& args) {
         else if (a == "--tab") opt.tab = true;
         else if (a == "--warm") { opt.warm = true; opt.run = next(); }
         else if (a == "--restore") { opt.restorePid = strtoul(next().c_str(), nullptr, 10); windowSwitch = true; }
+        else if (a == "--background") opt.background = windowSwitch = true;
         else if (a == "--claude-hook") return Session::claudeHook();
         else if (a == "--adopt") {
             opt.adoptPid = strtoul(next().c_str(), nullptr, 10);
@@ -520,6 +562,7 @@ static int run(const std::vector<std::string>& args) {
     os::releaseOwnConsole();
     trace("console released");
     os::ignoreConsoleInterrupts();
+    if (opt.background) return runBackground();
     return runWindow(opt);
 }
 

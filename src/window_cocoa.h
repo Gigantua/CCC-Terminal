@@ -161,6 +161,10 @@ public:
 
     static unsigned systemDpi() { return 96; }
 
+    // For the hidden ccc: nothing to watch, launchd ends it at logout.
+    static bool watchSession(int&) { return true; }
+    static void sessionEvents() {}
+
     static void allowForeground(unsigned long) {}
 
     Menu menuView() { std::lock_guard<std::mutex> l(menuMutex); return menu; }

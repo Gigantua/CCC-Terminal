@@ -670,9 +670,9 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     int count = 0;
     for (HANDLE h : { in, out, err })
         if (h && std::find(list, list + count, h) == list + count) list[count++] = h;
-    // The child inherits only these handles.
+    // The child inherits only these handles, or none: an empty list is no valid attribute.
     DWORD flags = CREATE_UNICODE_ENVIRONMENT | (s.noConsole ? DETACHED_PROCESS : s.hidden ? CREATE_NO_WINDOW : 0);
-    if (attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, count * sizeof(HANDLE))) {
+    if (count && attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, count * sizeof(HANDLE))) {
         si.lpAttributeList = attributes.get();
         flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
@@ -681,7 +681,7 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     std::wstring wcmd = wide(s.cmdline), wexe = wide(s.exe), wdir = wide(s.dir);
     std::vector<wchar_t> block;
     if (s.env) block = environmentBlock(*s.env);
-    BOOL ok = CreateProcessW(wexe.c_str(), &wcmd[0], nullptr, nullptr, TRUE, flags, block.empty() ? nullptr : block.data(),
+    BOOL ok = CreateProcessW(wexe.c_str(), &wcmd[0], nullptr, nullptr, count > 0, flags, block.empty() ? nullptr : block.data(),
                              s.dir.empty() ? nullptr : wdir.c_str(), &si.StartupInfo, &pi);
     error = (int)GetLastError();
     for (int k = 0; k < count; ++k) CloseHandle(list[k]);

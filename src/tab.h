@@ -265,6 +265,7 @@ private:
                     Packet p(Msg::Progress);
                     p.put((int32_t)progressState).put((int32_t)progressValue);
                     channel.send(p);
+                    if (settled) { Packet s(Msg::Settled); channel.send(s); }
                 }
             }
             if (!ready) continue;

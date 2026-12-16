@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <memory>
 #include <thread>
+#include "environment_id.h"
 #include "folders.h"
 #include "host.h"
 #include "input.h"
@@ -50,7 +51,10 @@ public:
             try {
                 shell->applyRegistryDefaults();
                 shell->applyDefaultColor();
+                uint32_t before = environmentid::origin();
                 shell->runAutoRun();
+                shell->syncEnvironment();
+                shell->setVariable("CCC_ENV", environmentid::note(before));
                 exitCode = shell->run();
             }
             catch (ccc::ExitShell& e) { exitCode = e.code; }
