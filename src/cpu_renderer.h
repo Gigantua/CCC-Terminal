@@ -19,12 +19,13 @@ class CpuRenderer : public Renderer {
 public:
     // Shows a frame: width x height top-down BGRA rows, width * 4 bytes apart, of which rows [top, bottom) changed.
     using ShowPixels = void (*)(void* window, const void* bgra, uint32_t width, uint32_t height, uint32_t top, uint32_t bottom);
+    // The atlas starts small, with room for ~750 glyphs of 9x19 pixels: Windows 95 runs in 8 MB. Few screens need more.
+    static constexpr size_t FIRST_ATLAS_BYTES = 512 << 10;
     // Larger frames are not drawn: no screen is that big, and the buffer would not fit in memory.
     static constexpr size_t MAX_PIXELS = (size_t)1 << 26;
 
     CpuRenderer(ShowPixels show, void* window) : showPixels(show), windowHandle(window) {
-        // calloc maps zero pages lazily: the atlas costs only the glyphs drawn into it.
-        atlasTexels = static_cast<uint32_t*>(std::calloc(ATLAS_BYTES, 1));
+        atlasTexels = static_cast<uint32_t*>(std::calloc(atlasSize, 1));
     }
 
     ~CpuRenderer() override {
@@ -49,6 +50,19 @@ public:
 
     std::unordered_map<uint64_t, uint32_t>& resident(Slot slot) override { return stores[slot].resident; }
     uint32_t* atlas() const override { return atlasTexels; }
+    size_t atlasBytes() const override { return atlasSize; }
+
+    bool growAtlas() override {
+        if (atlasSize >= ATLAS_BYTES) return false;
+        void* larger = std::calloc(atlasSize * 2, 1);
+        if (!larger) return false;
+        std::memcpy(larger, atlasTexels, atlasSize);
+        std::free(atlasTexels);
+        atlasTexels = static_cast<uint32_t*>(larger);
+        atlasSize *= 2;
+        return true;
+    }
+
     bool gpu() const override { return false; }
     void invalidate() override { full = true; }
 
@@ -61,7 +75,7 @@ public:
         if (!width || !height || !atlasTexels || (size_t)width * height > MAX_PIXELS) return;
         if (!constants.cellW || !constants.cellH) return;
         // Glyph numbers past the atlas (a font change that failed half way) read the empty tile 0 instead.
-        atlasTiles = (uint32_t)(ATLAS_BYTES / 4 / ((size_t)constants.cellW * constants.cellH));
+        atlasTiles = (uint32_t)(atlasSize / 4 / ((size_t)constants.cellW * constants.cellH));
         if (!atlasTiles) return;
         // The constants must describe the cells uploaded with them; anything else would read past the buffers.
         size_t cellCount = stores[CELLS].data.size() / sizeof(GpuCell);
@@ -118,6 +132,7 @@ private:
     void* windowHandle;
     Store stores[SLOTS];
     uint32_t* atlasTexels = nullptr;
+    size_t atlasSize = FIRST_ATLAS_BYTES;
     uint32_t width = 0, height = 0, shownW = 0, shownH = 0;
     std::vector<uint32_t> pixels;
     // Which pixel rows this frame draws, and the cells and constants the shown pixels were drawn from.

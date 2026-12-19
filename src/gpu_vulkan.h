@@ -21,7 +21,6 @@ public:
     using MakeSurface = VkSurfaceKHR (*)(VkInstance, PFN_vkGetInstanceProcAddr, void* window, const char* extension);
 
     Gpu() = default;
-    Gpu& operator=(Gpu&&) = default;
     ~Gpu() { destroy(); }
 
     // Everything that needs no window, so it can run while the window is still being made. surfaceExtensions are
@@ -60,39 +59,6 @@ public:
     const std::string& deviceName() const { return name; }
 
     bool lost() const override { return deviceLost; }
-
-    // Builds everything again on the same window. Fails while the driver is still coming back; call again later.
-    bool recover() override {
-        Gpu old;
-        std::swap(old.lib, lib);
-        std::swap(old.instanceExtensions, instanceExtensions);
-        std::swap(old.cacheFile, cacheFile);
-        old.makeSurface = makeSurface;
-        old.windowHandle = windowHandle;
-        old.skipCpu = skipCpu;
-        old.width = width;
-        old.height = height;
-        old.vsyncOn = vsyncOn;
-        destroy();
-        auto restore = [&] {
-            *this = Gpu();
-            lib = old.lib;
-            instanceExtensions = old.instanceExtensions;
-            cacheFile = old.cacheFile;
-            makeSurface = old.makeSurface;
-            windowHandle = old.windowHandle;
-            skipCpu = old.skipCpu;
-            width = old.width;
-            height = old.height;
-            vsyncOn = old.vsyncOn;
-        };
-        restore();
-        if (start(old.lib, old.instanceExtensions, old.cacheFile, old.skipCpu) && attach(old.makeSurface, old.windowHandle, old.width, old.height)) return true;
-        destroy();
-        restore();
-        deviceLost = true;
-        return false;
-    }
 
     bool pacesItself() const override { return presentMode == VK_PRESENT_MODE_FIFO_KHR; }
 

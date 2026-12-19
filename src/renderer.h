@@ -18,13 +18,16 @@ public:
     // What the slot already holds, so unchanged pictures are not copied again.
     virtual std::unordered_map<uint64_t, uint32_t>& resident(Slot slot) = 0;
     virtual uint32_t* atlas() const = 0;
+    virtual size_t atlasBytes() const { return ATLAS_BYTES; }
+    // Makes the atlas larger and keeps its tiles, at a new address; false if it is as large as it gets.
+    virtual bool growAtlas() { return false; }
     virtual void resize(uint32_t w, uint32_t h) = 0;
     virtual void beginFrame() {}
     virtual void draw(const GpuConstants& k, bool vsync, const std::string& shot = std::string()) = 0;
     virtual void waitIdle() {}
-    // True after a driver reset (TDR), a removed GPU or a lost surface; recover() builds everything again.
+    // True after a driver reset (TDR), a removed GPU or a lost surface, or a call that did not return
+    // (gpu_guard.h). It stays lost: the CPU draws until a new GPU context is ready.
     virtual bool lost() const { return false; }
-    virtual bool recover() { return true; }
     // FIFO waits for the display by itself; otherwise the caller paces frames to the compositor.
     virtual bool pacesItself() const { return false; }
     virtual bool gpu() const = 0;

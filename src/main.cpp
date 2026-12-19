@@ -2,7 +2,7 @@
 #include "../shell/cli.h"
 #include "glyphs.h"
 #include "cpu_renderer.h"
-#include "gpu_vulkan.h"
+#include "gpu_guard.h"
 #include "headless.h"
 #include "session.h"
 #include "settings.h"
@@ -52,10 +52,20 @@ private:
     float size = 0;
 };
 
+static uint32_t atlasTiles(const GlyphCache& glyphs, const Renderer& renderer) {
+    return (uint32_t)(renderer.atlasBytes() / ((size_t)glyphs.tileTexels() * 4));
+}
+
+static void attachAtlas(GlyphCache& glyphs, Renderer& renderer) {
+    // Room for the empty tile and a few more, however large the font is.
+    while (atlasTiles(glyphs, renderer) < 8 && renderer.growAtlas()) {}
+    glyphs.attach(renderer.atlas(), atlasTiles(glyphs, renderer));
+}
+
 static void applyFont(const FontChoice& font, GlyphCache& glyphs, FontSetter& setter, Renderer& renderer, Tabs& tabs, Window& win, unsigned dpi) {
     renderer.waitIdle();
     if (!setter.set(glyphs, font, dpi)) return;
-    glyphs.attach(renderer.atlas(), (uint32_t)(Renderer::ATLAS_BYTES / ((size_t)glyphs.tileTexels() * 4)));
+    attachAtlas(glyphs, renderer);
     renderer.invalidate();
     const FontMetrics& m = glyphs.metrics();
     int barWidth = Strip::scaled(12, dpi);
@@ -125,52 +135,7 @@ static GpuConstants stripConstants(GpuConstants k, const Strip& strip, const scr
     return k;
 }
 
-// The GPU, started in the background while the CPU draws, waiting for the render thread to take it over.
-class Handover {
-public:
-    void give(std::unique_ptr<Renderer> gpu) {
-        {
-            std::lock_guard<std::mutex> l(m);
-            ready = std::move(gpu);
-            waiting = true;
-        }
-        wakeFrame();
-    }
-
-    std::unique_ptr<Renderer> take() {
-        if (!waiting) return nullptr;
-        std::lock_guard<std::mutex> l(m);
-        waiting = false;
-        return std::move(ready);
-    }
-
-    // The first frame is on screen (or will never be: the window closed).
-    void shown() {
-        std::lock_guard<std::mutex> l(m);
-        if (!shownSet) { shownSet = true; firstFrame.set_value(); }
-    }
-
-    void waitShown() { shownFuture.wait(); }
-
-private:
-    std::promise<void> firstFrame;
-    std::shared_future<void> shownFuture = firstFrame.get_future().share();
-    bool shownSet = false;
-    std::mutex m;
-    std::unique_ptr<Renderer> ready;
-    std::atomic<bool> waiting{ false };
-};
-
 constexpr std::chrono::milliseconds QUIT_WAIT{ 3000 };
-
-static bool joinWithin(os::Thread& t, std::future<void>& done) {
-    if (done.wait_for(QUIT_WAIT) != std::future_status::ready) {
-        t.detach();
-        return false;
-    }
-    t.join();
-    return true;
-}
 
 // Ends the process without running destructors or DLL detach: a detached thread may still be inside the driver, holding
 // the loader lock or using the window it was given. Everything worth keeping is saved by then; the system frees the rest.
@@ -183,16 +148,110 @@ static bool joinWithin(os::Thread& t, std::future<void>& done) {
     _exit(code);
 }
 
+// The window thread's request for a frame while the window is being shown. It waits for the render thread, so until the
+// frame is done that thread must not call anything that sends the window a message (a title, the taskbar, the focus).
+class Opening {
+public:
+    static constexpr std::chrono::milliseconds LIMIT{ 100 };
+
+    // Window thread: returns when the frame is drawn, or after the limit.
+    void draw() {
+        std::unique_lock<std::mutex> l(m);
+        state = ASKED;
+        changed.notify_all();
+        changed.wait_for(l, LIMIT, [&] { return state == DONE; });
+    }
+
+    // Window thread: the window exists, or never will. No request comes any more.
+    void end() { set(DONE); }
+
+    // Render thread: whether a frame is wanted.
+    bool wanted() {
+        std::unique_lock<std::mutex> l(m);
+        changed.wait(l, [&] { return state != WAITING; });
+        return state == ASKED;
+    }
+    void drawn() { set(DONE); }
+
+private:
+    enum { WAITING, ASKED, DONE } state = WAITING;
+    std::mutex m;
+    std::condition_variable changed;
+
+    void set(decltype(state) s) {
+        std::lock_guard<std::mutex> l(m);
+        state = s;
+        changed.notify_all();
+    }
+};
+
 // Starts before the window: the glyph cache and the font take ~10 ms, done while the window and the tabs come up. go
 // says whether the window and the shell started.
-static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& current, Handover& handover, std::shared_future<bool> go, Session& session, InputQueue& inputs, const Options& opt, FontChoice& font, const std::atomic<bool>& quit, int& exitCode) {
-    constexpr unsigned RECOVER_MS = 500, RETRY_MS = 2000;
+static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& current, GpuSupervisor* gpus, Opening& firstShow, std::shared_future<bool> go, Session& session, InputQueue& inputs, const Options& opt, FontChoice& font, const std::atomic<bool>& quit, int& exitCode) {
     GlyphCache glyphs;
     FontSetter setter;
     bool ready = glyphs.init();
     trace(ready ? "render thread: glyphs ready" : "render thread: no glyphs");
     if (ready) setter.set(glyphs, font, Window::systemDpi());
     trace("render thread: font set, waiting for the window");
+    unsigned appliedDpi = 0;
+    Console::Frame bar;
+    // Builds and draws one frame; false if the renderer has no room for it. Sends the window no message.
+    auto paint = [&](Renderer& gpu, const screen::View& view, const Strip& strip, int w, int termH, unsigned dpi, const std::string& shot) {
+        bool blinkOn = blinkPhaseOn(secondsNow()), focused = win.focused;
+        screen::Highlight highlight = view.highlight;
+        highlight.hollowCursor = !focused;
+        if (!blinkOn && focused) highlight.cursorRow = highlight.cursorCol = -1;
+        strip::layout(bar, strip, tabs.stripTabs(), tabs.active, win.stripHover(), view.bg);
+        size_t termCells = (size_t)view.frame.cols * view.frame.rows;
+        GpuCell* cells = gpu.cells(termCells + bar.cols);
+        if (!cells) return false;
+        Menu menu = win.menuView();
+        Console::Frame withMenu;
+        if (menu.open) { withMenu = view.frame; menu.draw(withMenu); }
+        const Console::Frame& shownFrame = menu.open ? withMenu : view.frame;
+        auto build = [&] {
+            return screen::buildCells(shownFrame, highlight, view.fg, view.bg, glyphs, cells) &&
+                   screen::buildCells(bar, screen::Highlight(), view.fg, view.bg, glyphs, cells + termCells);
+        };
+        // The atlas is full: start over with what this frame needs, in a larger one if that alone nearly fills it.
+        if (!build()) {
+            gpu.waitIdle();
+            glyphs.reset();
+            gpu.invalidate();
+            while ((!build() || glyphs.crowded()) && gpu.growAtlas()) glyphs.placeAtlas(gpu.atlas(), atlasTiles(glyphs, gpu));
+        }
+        GpuConstants k = stripConstants(screen::constants(view, glyphs.metrics(), w, termH, win.scrollbarWidth, blinkOn), strip, view, win, dpi, (int)tabs.list.size());
+        k.stripOffset = (uint32_t)termCells;
+        k.stripCols = bar.cols;
+        k.pictureCount = screen::uploadPictures(view.frame, glyphs.metrics(), gpu);
+        gpu.draw(k, opt.vsync, shot);
+        return true;
+    };
+    // The window opens with the tab strip and an empty terminal; the shell's first screen follows when it comes.
+    if (firstShow.wanted()) {
+        if (ready && !tabs.list.empty()) {
+            unsigned dpi = win.dpi;
+            applyFont(font, glyphs, setter, *current, tabs, win, dpi);
+            appliedDpi = dpi;
+            win.tabCount = (int)tabs.list.size();
+            Strip strip = win.strip();
+            int w = win.width, h = win.height, termH = h - strip.height;
+            if (w > win.scrollbarWidth && termH > 0) {
+                tabs.broadcastSize(w, termH);
+                screen::View empty;
+                empty.fg = TERM_FG;
+                empty.bg = TERM_BG;
+                // One blank cell: the rest is margin, which has the same colour.
+                empty.frame.cols = empty.frame.rows = 1;
+                empty.frame.cells.assign(1, ' ');
+                empty.frame.attrs.assign(1, vt::Attr());
+                current->resize(w, h);
+                paint(*current, empty, strip, w, termH, dpi, std::string());
+            }
+        }
+        firstShow.drawn();
+    }
     if (!go.get()) return;
     trace("render thread: go");
     if (!ready) {
@@ -201,46 +260,37 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         return;
     }
     bool warm = !opt.exitAfterRun && opt.shot.empty(), opening = true;
-    unsigned appliedDpi = 0;
     bool blinking = true, firstFrame = true;
     std::string shownTitle;
-    Console::Frame bar;
     int shownProgress = 0;
     // The CPU renderer, kept until the GPU has drawn its first frame, so the window never goes blank in between.
     std::unique_ptr<Renderer> retired;
-    // A GPU that could not be built again after a reset: the CPU draws while it is retried every few seconds.
-    std::unique_ptr<Renderer> lostGpu;
-    double retryAt = 0;
+    bool afterLoss = false;
     while (!quit) {
-        waitForChange(blinking, (std::min)(tabs.expireParked(), current->lost() ? RECOVER_MS : lostGpu ? RETRY_MS : NO_LIMIT));
+        waitForChange(blinking, (std::min)(tabs.expireParked(), gpus ? gpus->waitMs() : NO_LIMIT));
         if (quit) break;
-        if (std::unique_ptr<Renderer> next = handover.take()) {
-            if (appliedDpi) glyphs.moveAtlas(next->atlas());
-            retired = std::move(current);
-            current = std::move(next);
-            trace("handover to the GPU");
-        }
-        // A GPU driver reset kills every Vulkan object: build them again and refill the glyph atlas. While the driver is
-        // gone (an update, a removed GPU) the CPU draws, so the window does not freeze.
+        // A driver reset, a removed GPU or a call that hangs: the CPU draws at once, and a new GPU context is tried later.
         if (current->lost()) {
-            appliedDpi = 0;
-            if (!current->recover()) {
-                trace("gpu lost: the CPU draws");
-                lostGpu = std::move(current);
-                retired.reset();
-                current = std::make_unique<CpuRenderer>(Window::showPixels, &win);
-                win.resumePixels();
-                retryAt = secondsNow() + RETRY_MS / 1000.0;
-            }
+            trace("gpu lost: the CPU draws");
+            auto cpu = std::make_unique<CpuRenderer>(Window::showPixels, &win);
+            // As much room as the glyphs in use take, so that they are drawn only once.
+            while (atlasTiles(glyphs, *cpu) < 2 * glyphs.tilesUsed() && cpu->growAtlas()) {}
+            // Before the GPU goes, and its atlas with it.
+            attachAtlas(glyphs, *cpu);
+            retired.reset();
+            current = std::move(cpu);
+            win.resumePixels();
+            gpus->lost();
+            afterLoss = true;
         }
-        if (lostGpu && secondsNow() >= retryAt) {
-            if (lostGpu->recover()) {
-                trace("gpu back");
+        if (gpus) {
+            if (std::unique_ptr<Renderer> next = gpus->poll()) {
+                if (appliedDpi) glyphs.moveAtlas(next->atlas(), atlasTiles(glyphs, *next));
                 retired = std::move(current);
-                current = std::move(lostGpu);
-                appliedDpi = 0;
+                current = std::move(next);
+                trace("handover to the GPU");
             }
-            else retryAt = secondsNow() + RETRY_MS / 1000.0;
+            if (gpus->takeRepaint()) current->invalidate();
         }
         Renderer& gpu = *current;
         for (const TabHandoff& h : inputs.takeHandoffs()) tabs.adopt(h, h.index);
@@ -290,49 +340,31 @@ static void renderLoop(Window& win, Tabs& tabs, std::unique_ptr<Renderer>& curre
         gpu.resize(w, h);
         gpu.beginFrame();
         if (gpu.lost()) { wakeFrame(); continue; }
-        bool blinkOn = blinkPhaseOn(secondsNow()), focused = win.focused;
-        screen::Highlight highlight = view.highlight;
-        highlight.hollowCursor = !focused;
-        if (!blinkOn && focused) highlight.cursorRow = highlight.cursorCol = -1;
-        strip::layout(bar, strip, tabs.stripTabs(), tabs.active, win.stripHover(), view.bg);
-        size_t termCells = (size_t)view.frame.cols * view.frame.rows;
-        GpuCell* cells = gpu.cells(termCells + bar.cols);
-        if (!cells) { wakeFrame(); continue; }
-        Menu menu = win.menuView();
-        Console::Frame withMenu;
-        if (menu.open) { withMenu = view.frame; menu.draw(withMenu); }
-        const Console::Frame& shownFrame = menu.open ? withMenu : view.frame;
-        auto build = [&] {
-            return screen::buildCells(shownFrame, highlight, view.fg, view.bg, glyphs, cells) &&
-                   screen::buildCells(bar, screen::Highlight(), view.fg, view.bg, glyphs, cells + termCells);
-        };
-        if (!build()) {
-            gpu.waitIdle();
-            glyphs.reset();
-            gpu.invalidate();
-            build();
-        }
-        GpuConstants k = stripConstants(screen::constants(view, glyphs.metrics(), w, termH, win.scrollbarWidth, blinkOn), strip, view, win, dpi, (int)tabs.list.size());
-        k.stripOffset = (uint32_t)termCells;
-        k.stripCols = bar.cols;
-        k.pictureCount = screen::uploadPictures(view.frame, glyphs.metrics(), gpu);
-        gpu.draw(k, opt.vsync, opt.shot);
+        if (!paint(gpu, view, strip, w, termH, dpi, opt.shot)) { wakeFrame(); continue; }
         if (firstFrame) {
             firstFrame = false;
             trace("first frame shown");
             wakeFrame();
             win.activate();
-            handover.shown();
+            // The driver loads its libraries under the process's loader lock, which the window and the font need as well:
+            // only now that the first frame is on screen.
+            if (gpus) gpus->begin();
+        }
+        if (afterLoss && !gpu.gpu()) {
+            afterLoss = false;
+            trace("first CPU frame after the loss");
         }
         if (retired && gpu.presented() && !gpu.lost()) {
             win.stopPixels();
             retired.reset();
+            trace("gpu: first frame shown");
         }
         if (gpu.lost()) wakeFrame();
         else if (opt.vsync && !gpu.pacesItself()) Window::waitForCompositor();
-        blinking = (focused && view.highlight.cursorRow >= 0) || view.frame.blinking;
+        blinking = (win.focused && view.highlight.cursorRow >= 0) || view.frame.blinking;
     }
-    current->waitIdle();
+    // Here, where the window still answers: a driver may send it messages while the swapchain goes.
+    if (gpus) gpus->finish();
 }
 
 // ccc --background: no window, only the user's background programs, for every window to take (background.h).
@@ -400,47 +432,37 @@ static int runWindow(const Options& opt) {
     // are. The GPU's driver takes 150+ ms to start; it takes over once it can present. Without a GPU the CPU keeps drawing.
     std::unique_ptr<Renderer> renderer = std::make_unique<CpuRenderer>(Window::showPixels, &win);
     trace("window: CPU renderer");
-    Handover handover;
+    Opening firstShow;
     std::promise<bool> started;
     std::shared_future<bool> go = started.get_future().share();
     std::atomic<bool> quit{ false };
     int exitCode = 0;
     Tabs tabs;
     Session session;
-    // Each thread says when it ends, so quitting can stop waiting for one stuck in a driver call.
-    std::promise<void> renderEnded, gpuEnded;
-    std::future<void> renderDone = renderEnded.get_future(), gpuDone = gpuEnded.get_future();
-    trace("window: starting the render thread");
-    os::Thread render([&] {
-        trace("render thread: start");
-        renderLoop(win, tabs, renderer, handover, go, session, inputs, opt, font, quit, exitCode);
-        renderEnded.set_value();
-        win.renderEnded();
-    });
+    // The thread says when it ends, so quitting can stop waiting for it.
+    std::promise<void> renderEnded;
+    std::future<void> renderDone = renderEnded.get_future();
     std::filesystem::path settingsFile = WindowSettings::path();
     std::filesystem::path pipelineCache = settingsFile.empty() ? settingsFile : settingsFile.parent_path() / "pipeline.bin";
     // CCC_GPU=0 keeps the CPU renderer: for broken drivers, and to test it.
     const char* gpuWanted = getenv("CCC_GPU");
     bool useGpu = !gpuWanted || strcmp(gpuWanted, "0") != 0;
-    os::Thread gpuStart([&] {
-        struct Ended {
-            std::promise<void>& p;
-            ~Ended() { p.set_value(); }
-        } ended{ gpuEnded };
-        // The driver loads its libraries under the process's loader lock, which the window and the font need as well:
-        // start once the first frame is on screen.
-        handover.waitShown();
-        if (!go.get() || quit || !useGpu) return;
+    GpuSupervisor gpus([&win, &quit, pipelineCache](Gpu& g) {
         VulkanLibrary library = VulkanLibrary::system();
-        auto g = std::make_unique<Gpu>();
-        bool ok = library && g->start(library, Window::surfaceExtensions(), pipelineCache, true) && !quit &&
-                  g->attach(Window::makeSurface, &win, win.width, win.height);
-        trace(ok ? "gpu ready" : "no gpu: the CPU keeps drawing");
-        if (ok) handover.give(std::move(g));
+        bool ok = library && g.start(library, Window::surfaceExtensions(), pipelineCache, true) && !quit &&
+                  g.attach(Window::makeSurface, &win, win.width, win.height);
+        if (ok) trace("gpu ready");
+        return ok;
+    });
+    trace("window: starting the render thread");
+    os::Thread render([&] {
+        trace("render thread: start");
+        renderLoop(win, tabs, renderer, useGpu ? &gpus : nullptr, firstShow, go, session, inputs, opt, font, quit, exitCode);
+        renderEnded.set_value();
+        win.renderEnded();
     });
     auto stop = [&] {
         quit = true;
-        handover.shown();
         requestFrame();
     };
     trace("window: threads started");
@@ -455,13 +477,16 @@ static int runWindow(const Options& opt) {
     else shellStarted = tabs.open(tabArgs(opt, true));
     trace(shellStarted ? "window: tab process started" : "window: tab process failed");
     if (remember && session.begin()) Window::restartAfterReboot("--restore " + std::to_string(Session::processId()));
+#ifdef _WIN32
+    win.drawOpening = [&firstShow] { firstShow.draw(); };
+#endif
     bool created = win.create(clientW, clientH, inputs, saved);
     trace(created ? "window created" : "window: create failed");
+    firstShow.end();
     started.set_value(created && shellStarted);
     if (!created || !shellStarted) {
         stop();
         render.join();
-        if (!joinWithin(gpuStart, gpuDone)) quitNow(1);
         if (created) win.alert("Cannot start the shell process.");
         return 1;
     }
@@ -479,9 +504,8 @@ static int runWindow(const Options& opt) {
         savePlacement();
         quitNow(exitCode);
     }
-    bool gpuStuck = !joinWithin(gpuStart, gpuDone);
+    bool gpuStuck = !gpus.allEnded();
     renderer.reset();
-    handover.take();
     savePlacement();
     // Closed with tabs (the X, Alt+F4): they reopen with the next ccc. The last tab ended or moved away: nothing to reopen.
     if (tabs.list.empty()) session.end();

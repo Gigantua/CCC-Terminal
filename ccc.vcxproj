@@ -160,6 +160,7 @@
     <ClInclude Include="src\glyphs_directwrite.h" />
     <ClInclude Include="src\glyphs_gdi.h" />
     <ClInclude Include="src\gpu_data.h" />
+    <ClInclude Include="src\gpu_guard.h" />
     <ClInclude Include="src\gpu_vulkan.h" />
     <ClInclude Include="src\handoff.h" />
     <ClInclude Include="src\headless.h" />

@@ -5,10 +5,15 @@
 #define VK_NO_PROTOTYPES
 #endif
 #include <vulkan/vulkan.h>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
+#include "../shell/trace.h"
 #ifdef _WIN32
 #include "../shell/win_compat.h"
 #else
@@ -20,6 +25,9 @@
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name);
 #endif
 
+// Every Vulkan function ccc calls. The lists are also the watchdog's: each function is loaded behind WatchedCall and runs on
+// a GPU thread (gpu_guard.h) that the render thread waits for only so long. One that is not here cannot be called, and
+// tests/gpu_watchdog.cpp hangs each of them in turn.
 #define CCC_VULKAN_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceExtensionProperties)
 
 #define CCC_VULKAN_INSTANCE(X)                                                                                                  \
@@ -81,9 +89,97 @@ private:
     }
 };
 
+// A broken driver, simulated: the n-th call of one Vulkan function hangs. CCC_GPU_FAULT=<function>:<n>[+][:<ms>], with +
+// every call from the n-th on, for ms milliseconds or without ms forever. vkQueueSubmit:200 hangs in the 200th frame.
+class VulkanFault {
+public:
+    static VulkanFault& get() {
+        static VulkanFault f;
+        return f;
+    }
+
+    // The name must outlive the fault.
+    void arm(const char* function, long nth, bool every = false, long ms = -1) {
+        release();
+        name = function;
+        from = nth;
+        repeat = every;
+        duration = ms;
+        calls = hits = 0;
+        armed = true;
+    }
+
+    // No more hangs, and the calls that hang now return.
+    void release() {
+        armed = false;
+        while (hanging) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    long fired() const { return hits; }
+
+    void pass(const char* function) {
+        if (!armed || std::strcmp(name, function) != 0) return;
+        long n = ++calls;
+        if (repeat ? n < from : n != from) return;
+        ++hanging;
+        ++hits;
+        trace((std::string("gpu fault: ") + function + " hangs").c_str());
+        auto begun = std::chrono::steady_clock::now();
+        while (armed && (duration < 0 || std::chrono::steady_clock::now() - begun < std::chrono::milliseconds(duration)))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        --hanging;
+    }
+
+private:
+    const char* name = "";
+    std::string given;
+    long from = 0, duration = -1;
+    bool repeat = false;
+    std::atomic<bool> armed{ false };
+    std::atomic<long> calls{ 0 }, hits{ 0 }, hanging{ 0 };
+
+    VulkanFault() {
+        const char* v = std::getenv("CCC_GPU_FAULT");
+        const char* colon = v ? std::strchr(v, ':') : nullptr;
+        if (!colon) return;
+        given.assign(v, colon);
+        char* end = nullptr;
+        long nth = std::strtol(colon + 1, &end, 10);
+        bool every = *end == '+';
+        if (every) ++end;
+        arm(given.c_str(), nth, every, *end == ':' ? std::strtol(end + 1, nullptr, 10) : -1);
+    }
+};
+
+// Where this thread notes the Vulkan function it is in, so the watchdog can name the one that hangs.
+inline thread_local std::atomic<const char*>* vulkanCall = nullptr;
+
+// Stands before one function of the lists above. Tag makes it unique: functions may share a signature.
+template <class Tag, class F> struct WatchedCall;
+template <class Tag, class R, class... A> struct WatchedCall<Tag, R(VKAPI_PTR*)(A...)> {
+    static inline std::atomic<R(VKAPI_PTR*)(A...)> real{ nullptr };
+    struct Note {
+        Note() { if (vulkanCall) *vulkanCall = Tag::text(); }
+        ~Note() { if (vulkanCall) *vulkanCall = nullptr; }
+    };
+    static R VKAPI_CALL call(A... a) {
+        Note note;
+        VulkanFault::get().pass(Tag::text());
+        return real.load(std::memory_order_relaxed)(a...);
+    }
+};
+
+template <class Tag, class F> F watched(F f) {
+    if (!f) return nullptr;
+    WatchedCall<Tag, F>::real = f;
+    return WatchedCall<Tag, F>::call;
+}
+
 // The functions one Gpu calls, loaded from its library. Members carry the API's names, so calls read as usual.
 struct VulkanApi {
-#define CCC_VULKAN_MEMBER(name) PFN_##name name = nullptr;
+#define CCC_VULKAN_MEMBER(name)                                          \
+    struct Tag_##name { static const char* text() { return #name; } }; \
+    PFN_##name name = nullptr;
     CCC_VULKAN_GLOBAL(CCC_VULKAN_MEMBER)
     CCC_VULKAN_INSTANCE(CCC_VULKAN_MEMBER)
 #undef CCC_VULKAN_MEMBER
@@ -92,14 +188,14 @@ struct VulkanApi {
     bool loadGlobal(PFN_vkGetInstanceProcAddr getProc) {
         vkGetInstanceProcAddr = getProc;
         if (!getProc) return false;
-#define CCC_VULKAN_LOAD(name) name = reinterpret_cast<PFN_##name>(getProc(VK_NULL_HANDLE, #name));
+#define CCC_VULKAN_LOAD(name) name = watched<Tag_##name>(reinterpret_cast<PFN_##name>(getProc(VK_NULL_HANDLE, #name)));
         CCC_VULKAN_GLOBAL(CCC_VULKAN_LOAD)
 #undef CCC_VULKAN_LOAD
         return vkCreateInstance && vkEnumerateInstanceExtensionProperties;
     }
 
     bool loadInstance(VkInstance instance) {
-#define CCC_VULKAN_LOAD(name) name = reinterpret_cast<PFN_##name>(vkGetInstanceProcAddr(instance, #name));
+#define CCC_VULKAN_LOAD(name) name = watched<Tag_##name>(reinterpret_cast<PFN_##name>(vkGetInstanceProcAddr(instance, #name)));
         CCC_VULKAN_INSTANCE(CCC_VULKAN_LOAD)
 #undef CCC_VULKAN_LOAD
         return vkCreateDevice && vkQueueSubmit && vkCreateGraphicsPipelines && vkCreateSwapchainKHR;

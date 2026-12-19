@@ -30,6 +30,8 @@ class Window {
 public:
     HWND hwnd = nullptr;
     std::atomic<int> width{ 0 }, height{ 0 };
+    // Draws a frame with showPixels while the window is being shown, so that it opens with a finished one.
+    std::function<void()> drawOpening;
     std::atomic<UINT> dpi{ 96 };
     std::atomic<int> scrollbarWidth{ 12 };
     static constexpr UINT_PTR DRAG_TIMER = 1, ACTIVATE_TIMER = 2;
@@ -919,6 +921,18 @@ private:
             // A software frame paints the whole window in WM_PAINT: filling first would flash the background.
             {
                 std::lock_guard<std::mutex> l(pixelsMutex);
+                if (!pixels.empty()) return 1;
+            }
+            // Sent inside the first ShowWindow, with the window in its final size, also when it opens maximized.
+            if (auto draw = std::exchange(drawOpening, nullptr)) {
+                RECT client;
+                GetClientRect(hwnd, &client);
+                width = client.right;
+                height = client.bottom;
+                dpi = winx::windowDpi(hwnd);
+                draw();
+                std::lock_guard<std::mutex> l(pixelsMutex);
+                trace(pixels.empty() ? "first paint: background only" : "first paint: a finished frame");
                 if (!pixels.empty()) return 1;
             }
             RECT r;
