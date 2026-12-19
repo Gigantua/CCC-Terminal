@@ -141,6 +141,7 @@ The output goes to `bin/`.
 | cmd.exe comparison (Windows) | `shell\tests\run_tests.cmd` | batch files run under cmd.exe and ccc, outputs diffed |
 | Console server (Windows) | `shell\tests\console\run.ps1 [-Only name]` | headless scripts driving real programs through the console server |
 | Portable batch files | `sh shell/tests/linux/run.sh` | `l1`-`l3` against recorded cmd.exe output |
+| GPU watchdog | `tests\gpu_watchdog.cmd`, `sh tests/gpu_watchdog.sh` | hangs every Vulkan function in turn in a fake driver; needs no GPU |
 | pty (Linux, macOS) | `bin/ccc --headless shell/tests/linux/pty.txt`, `shell/tests/macos/pty.txt` | controlling terminal, window size, Ctrl+C, full-screen programs |
 
 `ccc --headless script.txt` runs the terminal logic without a window or GPU and prints screens. `ccc --shot file.bmp` writes every drawn
@@ -167,3 +168,12 @@ ccc is released under the MIT License (`LICENSE`). The bundled Cascadia Mono fon
 process was created: when the window exists, when the first frame is shown, and when the GPU takes over.
 
 `CCC_GPU=0` keeps the CPU renderer and does not start the GPU: for testing, and for a broken graphics driver.
+
+## GPU watchdog
+
+All Vulkan calls run on a thread of their own. If the GPU does not answer within 150 ms (500 ms for a context's first frame), or the
+driver resets, the CPU draws from the next frame on, and ccc tries a new GPU context after 30 seconds. A thread that the driver never
+gives back is abandoned; after three of those the CPU keeps drawing.
+
+`CCC_GPU_FAULT=<function>:<n>[+][:<ms>]` simulates a broken driver: the n-th call of that Vulkan function (with `+`, every call from the
+n-th on) hangs for ms milliseconds, or forever. `CCC_GPU_FAULT=vkQueueSubmit:200` with `CCC_TRACE=1` shows the switch and the return.

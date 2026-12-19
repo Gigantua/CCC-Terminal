@@ -68,10 +68,19 @@ public:
     }
 
     // Another Gpu took over: copy the tiles in use to its atlas, so glyph numbers stay valid.
-    void moveAtlas(uint32_t* to) {
+    void moveAtlas(uint32_t* to, uint32_t tileCapacity) {
         if (atlas && to) std::memcpy(to, atlas, (size_t)nextTile * tileTexels() * 4);
-        atlas = to;
+        placeAtlas(to, tileCapacity);
     }
+
+    // The atlas is at another address, its tiles unchanged.
+    void placeAtlas(uint32_t* to, uint32_t tileCapacity) {
+        atlas = to;
+        capacity = tileCapacity;
+        overflowed = false;
+    }
+
+    uint32_t tilesUsed() const { return nextTile; }
 
     void reset() {
         ascii.fill(0);
@@ -83,13 +92,18 @@ public:
     }
 
     bool overflow() const { return overflowed; }
+    // Starting over would soon be needed again.
+    bool crowded() const { return nextTile > capacity / 2; }
 
     uint32_t glyph(uint32_t id, const Console::Frame& f, int style) {
         if (id == ' ') return 0;
         if (id < 128) {
             uint32_t& slot = ascii[style * 128 + id];
-            if (!slot) slot = rasterize(std::u32string(1, (char32_t)id), style, 1) + 1;
-            return slot - 1;
+            if (slot) return slot - 1;
+            uint32_t g = rasterize(std::u32string(1, (char32_t)id), style, 1);
+            // A glyph that found no room is not remembered as blank: the atlas may grow.
+            if (!overflowed) slot = g + 1;
+            return g;
         }
         if (id < Console::CLUSTER_BASE) {
             uint64_t key = (uint64_t)id | (uint64_t)style << 32;
@@ -97,7 +111,7 @@ public:
             if (it != singles.end()) return it->second;
             char32_t cp = (char32_t)id;
             uint32_t g = boxdraw::drawable(cp) ? rasterizeBox(cp) : rasterize(std::u32string(1, cp), style, Console::clusterWidth(&cp, 1));
-            singles.emplace(key, g);
+            if (!overflowed) singles.emplace(key, g);
             return g;
         }
         const std::u32string& text = f.clusters[id - Console::CLUSTER_BASE];
@@ -106,7 +120,7 @@ public:
         auto it = clusters.find(key);
         if (it != clusters.end()) return it->second;
         uint32_t g = rasterize(text, style, Console::clusterWidth(text.data(), text.size()));
-        clusters.emplace(std::move(key), g);
+        if (!overflowed) clusters.emplace(std::move(key), g);
         return g;
     }
 
