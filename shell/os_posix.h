@@ -77,6 +77,13 @@ inline void releaseOwnConsole() {}
 
 inline Handle takeStdHandle(int fd) { return fd; }
 
+// A handle from Spawn::pass, by its number on the command line.
+inline Handle takePassedHandle(const std::string& number) {
+    int fd = atoi(number.c_str());
+    if (fd < 3 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return NO_HANDLE;
+    return fd;
+}
+
 // An app started from Finder, the Dock or a desktop launcher gets the service manager's environment, without what
 // ~/.profile, ~/.bashrc or ~/.zshrc add (Homebrew, ~/.local/bin, ...). Ask the user's login shell for its environment once
 // and adopt it, so tabs find the same commands a terminal does. -i because many rc files return early when not interactive.
@@ -292,6 +299,8 @@ struct Process {
 struct Spawn {
     std::string exe, cmdline, dir;
     Handle in = NO_HANDLE, out = NO_HANDLE, err = NO_HANDLE;
+    // Two more handles for the child, or none. The command line gets their numbers at its end, for takePassedHandle.
+    Handle pass[2] = { NO_HANDLE, NO_HANDLE };
     const EnvList* env = nullptr;
     bool hidden = false;
     // Windows: no console at all (a tab hosts its own console server), which saves starting a conhost.
@@ -793,15 +802,16 @@ inline int startProcess(const std::string& exe, const std::string& cmdline, posi
 inline bool spawn(const Spawn& s, Process& p, int& error) {
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
-    int src[3] = { s.in, s.out, s.err };
+    // The passed ones become 3 and 4.
+    int src[5] = { s.in, s.out, s.err, s.pass[0], s.pass[1] };
     std::vector<int> temps;
-    for (int k = 0; k < 3; ++k)
-        if (src[k] >= 0 && src[k] < 3 && src[k] != k) { src[k] = fcntl(src[k], F_DUPFD_CLOEXEC, 3); temps.push_back(src[k]); }
-    for (int k = 0; k < 3; ++k)
+    for (int k = 0; k < 5; ++k)
+        if (src[k] >= 0 && src[k] < 5 && src[k] != k) { src[k] = fcntl(src[k], F_DUPFD_CLOEXEC, 5); temps.push_back(src[k]); }
+    for (int k = 0; k < 5; ++k)
         if (src[k] >= 0) posix_spawn_file_actions_adddup2(&fa, src[k], k);
     if (!s.dir.empty()) kernel::addChdir(&fa, s.dir);
     pid_t pid = -1;
-    int rc = startProcess(s.exe, s.cmdline, &fa, false, s.env, pid);
+    int rc = startProcess(s.exe, s.pass[0] >= 0 ? s.cmdline + " 3 4" : s.cmdline, &fa, false, s.env, pid);
     posix_spawn_file_actions_destroy(&fa);
     for (int t : temps) ::close(t);
     if (rc) { error = rc; errno = rc; return false; }

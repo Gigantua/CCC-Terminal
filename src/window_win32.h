@@ -144,11 +144,11 @@ public:
         snprintf(line, sizeof line, "give tab: target window %p, process %lu, opened %p (error %lu)", (void*)target, pid, (void*)proc, proc ? 0 : GetLastError());
         trace(line);
         if (!proc) return false;
-        HANDLE src[3] = { h.in, h.out, h.process.handle };
-        HANDLE dst[3] = {};
+        HANDLE src[6] = { h.in, h.out, h.process.handle, h.under.in, h.under.out, h.under.process.handle };
+        HANDLE dst[6] = {};
         bool ok = true;
         // A missing handle (a tab whose process could not be opened) stays missing instead of failing the move.
-        for (int i = 0; i < 3 && ok; ++i) {
+        for (int i = 0; i < (h.covers() ? 6 : 3) && ok; ++i) {
             ok = !src[i] || DuplicateHandle(GetCurrentProcess(), src[i], proc, &dst[i], 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE;
             snprintf(line, sizeof line, "give tab: handle %d duplicated: %s (error %lu)", i, ok ? "yes" : "no", ok ? 0 : GetLastError());
             trace(line);
@@ -157,6 +157,9 @@ public:
         sent.in = dst[0];
         sent.out = dst[1];
         sent.process.handle = dst[2];
+        sent.under.in = dst[3];
+        sent.under.out = dst[4];
+        sent.under.process.handle = dst[5];
         COPYDATASTRUCT cd = { HANDOFF_DATA, sizeof(sent), &sent };
         DWORD_PTR accepted = 0;
         ok = ok && SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cd), sendFlags, 5000, &accepted) && accepted;

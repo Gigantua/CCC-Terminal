@@ -17,15 +17,9 @@ inline Answer ask(const std::string& command, TabHandoff& given) {
     int s = autostart::request(command.empty() ? autostart::Ask::STATE : autostart::Ask::TAKE, command, build(), environmentid::origin());
     if (s < 0) return NOBODY;
     tabsocket::Wire w = {};
-    int fds[2] = { -1, -1 };
-    bool ok = tabsocket::receive(s, w, fds);
+    bool ok = tabsocket::receive(s, w, given);
     ::close(s);
     if (!ok) return NOBODY;
-    if (fds[0] >= 0) {
-        given.in = fds[0];
-        given.out = fds[1];
-        given.process = os::openProcess((unsigned long)w.pid);
-    }
     return (Answer)w.x;
 }
 
@@ -130,7 +124,7 @@ private:
             if (r.what == autostart::Ask::TAKE && w.x == READY && tabs.giveWarm(command, h)) {
                 w.pid = (int32_t)os::processId(h.process);
                 // If nobody takes it, closing its pipes ends it.
-                tabsocket::send(c, w, h.in, h.out);
+                tabsocket::send(c, w, h);
                 closeHandoff(h);
             }
             else if (write(c, &w, sizeof w) < 0) {}

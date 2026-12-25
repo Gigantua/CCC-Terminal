@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <new>
 
 #pragma comment(lib, "mpr.lib")
 #pragma comment(lib, "shell32.lib")
@@ -158,6 +159,13 @@ inline Handle takeStdHandle(int fd) {
     return own;
 }
 
+// A handle from Spawn::pass, by its number on the command line.
+inline Handle takePassedHandle(const std::string& number) {
+    HANDLE h = reinterpret_cast<HANDLE>((uintptr_t)strtoull(number.c_str(), nullptr, 10)), own = nullptr;
+    if (h) DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    return own;
+}
+
 inline bool isConsole(Handle h) { return GetFileType(h) == FILE_TYPE_CHAR; }
 
 inline Handle opened(HANDLE h) { return h == INVALID_HANDLE_VALUE ? NO_HANDLE : h; }
@@ -179,14 +187,42 @@ inline Handle openWrite(const std::string& path, bool append) {
 
 inline Handle openNull() { return opened(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr)); }
 
+// Windows has no memory left to give (all of RAM and the page file is promised to programs), often for a moment only.
+// Waits a little: true to try again, false once this thread has waited a minute without getting any.
+inline bool waitForMemory() {
+    constexpr DWORD STEP = 50, AGAIN = 1000, LIMIT = 60000;
+    thread_local DWORD began = 0, last = 0;
+    DWORD now = GetTickCount();
+    if (now - last > AGAIN) began = now;
+    bool wait = now - began < LIMIT;
+    if (wait) Sleep(STEP);
+    last = GetTickCount();
+    return wait;
+}
+
+// An allocation that fails waits and is tried again. The exception would end the process, and a tab's programs with it.
+inline void keepWhenMemoryRunsOut() {
+    std::set_new_handler([] { if (!waitForMemory()) throw std::bad_alloc(); });
+}
+
+// A read or write that failed for want of memory: the other end is still there.
+inline bool retryForMemory() {
+    DWORD e = GetLastError();
+    return (e == ERROR_NO_SYSTEM_RESOURCES || e == ERROR_COMMITMENT_LIMIT) && waitForMemory();
+}
+
 inline size_t read(Handle h, char* p, size_t n) {
     DWORD got = 0;
-    return ReadFile(h, p, (DWORD)n, &got, nullptr) ? got : 0;
+    while (!ReadFile(h, p, (DWORD)n, &got, nullptr))
+        if (!retryForMemory()) return 0;
+    return got;
 }
 
 inline bool write(Handle h, const char* p, size_t n) {
     DWORD w;
-    return WriteFile(h, p, (DWORD)n, &w, nullptr) != 0;
+    while (!WriteFile(h, p, (DWORD)n, &w, nullptr))
+        if (!retryForMemory()) return false;
+    return true;
 }
 
 inline void close(Handle h) { if (h) CloseHandle(h); }
@@ -223,6 +259,8 @@ struct Process {
 struct Spawn {
     std::string exe, cmdline, dir;
     Handle in = NO_HANDLE, out = NO_HANDLE, err = NO_HANDLE;
+    // Two more handles for the child, or none. The command line gets their numbers at its end, for takePassedHandle.
+    Handle pass[2] = { NO_HANDLE, NO_HANDLE };
     const EnvList* env = nullptr;
     bool hidden = false;
     // Windows: no console at all (a tab hosts its own console server), which saves starting a conhost.
@@ -666,9 +704,16 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     si.StartupInfo.hStdInput = in;
     si.StartupInfo.hStdOutput = out;
     si.StartupInfo.hStdError = err;
-    HANDLE list[3];
+    HANDLE list[5];
     int count = 0;
-    for (HANDLE h : { in, out, err })
+    std::string cmdline = s.cmdline;
+    HANDLE pass[2] = {};
+    if (s.pass[0])
+        for (int k = 0; k < 2; ++k) {
+            pass[k] = inheritable(s.pass[k]);
+            cmdline += " " + std::to_string((unsigned long long)reinterpret_cast<uintptr_t>(pass[k]));
+        }
+    for (HANDLE h : { in, out, err, pass[0], pass[1] })
         if (h && std::find(list, list + count, h) == list + count) list[count++] = h;
     // The child inherits only these handles, or none: an empty list is no valid attribute.
     DWORD flags = CREATE_UNICODE_ENVIRONMENT | (s.noConsole ? DETACHED_PROCESS : s.hidden ? CREATE_NO_WINDOW : 0);
@@ -678,7 +723,7 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     }
     else si.StartupInfo.cb = sizeof(si.StartupInfo);
     PROCESS_INFORMATION pi = {};
-    std::wstring wcmd = wide(s.cmdline), wexe = wide(s.exe), wdir = wide(s.dir);
+    std::wstring wcmd = wide(cmdline), wexe = wide(s.exe), wdir = wide(s.dir);
     std::vector<wchar_t> block;
     if (s.env) block = environmentBlock(*s.env);
     BOOL ok = CreateProcessW(wexe.c_str(), &wcmd[0], nullptr, nullptr, count > 0, flags, block.empty() ? nullptr : block.data(),

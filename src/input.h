@@ -21,11 +21,18 @@ struct InputEvent {
     bool super = false;
 };
 
-struct TabHandoff {
+// A tab's process and the pipes to it.
+struct TabEnds {
     os::Handle in = os::NO_HANDLE, out = os::NO_HANDLE;
     os::Process process;
+};
+
+struct TabHandoff : TabEnds {
     int32_t x = 0, y = 0;
     int index = -1;
+    // The tab that this one covers (Tab::under), if any: both move together.
+    TabEnds under;
+    bool covers() const { return under.in != os::NO_HANDLE; }
 };
 
 class InputQueue {
