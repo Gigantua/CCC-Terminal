@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <new>
 
 #pragma comment(lib, "mpr.lib")
 #pragma comment(lib, "shell32.lib")
@@ -186,14 +187,42 @@ inline Handle openWrite(const std::string& path, bool append) {
 
 inline Handle openNull() { return opened(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr)); }
 
+// Windows has no memory left to give (all of RAM and the page file is promised to programs), often for a moment only.
+// Waits a little: true to try again, false once this thread has waited a minute without getting any.
+inline bool waitForMemory() {
+    constexpr DWORD STEP = 50, AGAIN = 1000, LIMIT = 60000;
+    thread_local DWORD began = 0, last = 0;
+    DWORD now = GetTickCount();
+    if (now - last > AGAIN) began = now;
+    bool wait = now - began < LIMIT;
+    if (wait) Sleep(STEP);
+    last = GetTickCount();
+    return wait;
+}
+
+// An allocation that fails waits and is tried again. The exception would end the process, and a tab's programs with it.
+inline void keepWhenMemoryRunsOut() {
+    std::set_new_handler([] { if (!waitForMemory()) throw std::bad_alloc(); });
+}
+
+// A read or write that failed for want of memory: the other end is still there.
+inline bool retryForMemory() {
+    DWORD e = GetLastError();
+    return (e == ERROR_NO_SYSTEM_RESOURCES || e == ERROR_COMMITMENT_LIMIT) && waitForMemory();
+}
+
 inline size_t read(Handle h, char* p, size_t n) {
     DWORD got = 0;
-    return ReadFile(h, p, (DWORD)n, &got, nullptr) ? got : 0;
+    while (!ReadFile(h, p, (DWORD)n, &got, nullptr))
+        if (!retryForMemory()) return 0;
+    return got;
 }
 
 inline bool write(Handle h, const char* p, size_t n) {
     DWORD w;
-    return WriteFile(h, p, (DWORD)n, &w, nullptr) != 0;
+    while (!WriteFile(h, p, (DWORD)n, &w, nullptr))
+        if (!retryForMemory()) return false;
+    return true;
 }
 
 inline void close(Handle h) { if (h) CloseHandle(h); }

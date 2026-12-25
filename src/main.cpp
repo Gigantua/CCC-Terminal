@@ -599,6 +599,7 @@ static int run(const std::vector<std::string>& args) {
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
+    os::keepWhenMemoryRunsOut();
     trace("wmain");
     std::vector<std::string> args;
     for (int i = 0; i < argc; ++i) args.push_back(ccc::U(argv[i]));
