@@ -3,9 +3,11 @@
 #include "window.h"
 
 inline void closeHandoff(TabHandoff& h) {
-    os::close(h.in);
-    os::close(h.out);
-    os::closeProcess(h.process);
+    for (TabEnds* e : { static_cast<TabEnds*>(&h), &h.under }) {
+        os::close(e->in);
+        os::close(e->out);
+        os::closeProcess(e->process);
+    }
 }
 
 inline bool giveToNewWindow(const TabHandoff& h) {
@@ -14,6 +16,11 @@ inline bool giveToNewWindow(const TabHandoff& h) {
     s.cmdline = quoteArg(s.exe) + " --adopt " + std::to_string(os::processId(h.process)) + " " + std::to_string(h.x) + " " + std::to_string(h.y);
     s.in = h.in;
     s.out = h.out;
+    if (h.covers()) {
+        s.cmdline += " --adopt-under " + std::to_string(os::processId(h.under.process));
+        s.pass[0] = h.under.in;
+        s.pass[1] = h.under.out;
+    }
     os::Process window;
     int error = 0;
     if (!os::spawn(s, window, error)) return false;

@@ -66,25 +66,27 @@ public:
         return true;
     }
 
-    void adopt(const TabHandoff& h) {
+    // covered: under a program from the background, whose end this window reports to the tab.
+    void adopt(const TabEnds& h, bool covered = false) {
         channel.in = h.in;
         channel.out = h.out;
         process = h.process;
-        resume();
+        resume(covered);
     }
 
-    void resume() {
+    void resume(bool covered = false) {
         if (reader.joinable()) reader.join();
         handedOff = false;
         activity = false;
         reader = os::Thread([this] { readLoop(); });
         Packet p(Msg::Attach);
+        p.put(covered);
         channel.send(p);
     }
 
     bool parked() const { return handedOff; }
 
-    bool detach(TabHandoff& h) {
+    bool detach(TabEnds& h) {
         Packet p(Msg::Detach);
         channel.send(p);
         if (reader.joinable()) reader.join();
@@ -359,6 +361,10 @@ public:
     void adopt(const TabHandoff& h, int index) {
         auto t = std::make_unique<Tab>();
         t->adopt(h);
+        if (h.covers()) {
+            t->under = std::make_unique<Tab>();
+            t->under->adopt(h.under, true);
+        }
         insert(std::move(t), index);
     }
 
@@ -372,7 +378,8 @@ public:
 
     bool take(int i, TabHandoff& h) {
         if (i < 0 || i >= (int)list.size() || !list[i]->detach(h)) return false;
-        if (list[i]->under) { list[i]->settled = true; uncover(i, 0); return true; }
+        // One that has ended stays behind.
+        if (list[i]->under && !list[i]->under->detach(h.under)) endInBackground(std::move(list[i]->under));
         list[i]->active = false;
         list.erase(list.begin() + i);
         if (active > i || active >= (int)list.size()) active = (std::max)(0, active - 1);

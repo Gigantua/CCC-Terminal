@@ -142,6 +142,7 @@ The output goes to `bin/`.
 | Console server (Windows) | `shell\tests\console\run.ps1 [-Only name]` | headless scripts driving real programs through the console server |
 | Portable batch files | `sh shell/tests/linux/run.sh` | `l1`-`l3` against recorded cmd.exe output |
 | GPU watchdog | `tests\gpu_watchdog.cmd`, `sh tests/gpu_watchdog.sh` | hangs every Vulkan function in turn in a fake driver; needs no GPU |
+| Moving tabs (Windows) | `python tests/tab_move.py` | drags tabs between windows on a hidden desktop, also ones that show a background program |
 | pty (Linux, macOS) | `bin/ccc --headless shell/tests/linux/pty.txt`, `shell/tests/macos/pty.txt` | controlling terminal, window size, Ctrl+C, full-screen programs |
 
 `ccc --headless script.txt` runs the terminal logic without a window or GPU and prints screens. `ccc --shot file.bmp` writes every drawn

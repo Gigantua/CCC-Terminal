@@ -20,6 +20,7 @@ struct Options {
     float points = 12;
     unsigned long adoptPid = 0, restorePid = 0;
     int adoptX = 0, adoptY = 0;
+    TabEnds adoptUnder;
 };
 
 static std::string tabArgs(const Options& opt, bool first) {
@@ -419,6 +420,7 @@ static int runWindow(const Options& opt) {
     TabHandoff adopted;
     if (opt.adopting) {
         adopted = adoptedHandoff(opt.adoptPid, opt.adoptX, opt.adoptY);
+        adopted.under = opt.adoptUnder;
         int w = saved.hasRect ? saved.rect.right - saved.rect.left : clientW, h = saved.hasRect ? saved.rect.bottom - saved.rect.top : clientH;
         int left = opt.adoptX - Strip::scaled(90, Window::systemDpi()), top = opt.adoptY - Strip::scaled(18, Window::systemDpi());
         saved.rect = { left, top, left + w, top + h };
@@ -544,6 +546,11 @@ static int run(const std::vector<std::string>& args) {
             opt.adoptX = atoi(next().c_str());
             opt.adoptY = atoi(next().c_str());
             opt.adopting = windowSwitch = true;
+        }
+        else if (a == "--adopt-under") {
+            opt.adoptUnder.process = os::openProcess(strtoul(next().c_str(), nullptr, 10));
+            opt.adoptUnder.in = os::takePassedHandle(next());
+            opt.adoptUnder.out = os::takePassedHandle(next());
         }
         else if (a == "--headless") {
 #ifndef _WIN32

@@ -52,4 +52,55 @@ wait_until '[ $(count) -ge 3 ]'
 check "tab dropped on the desktop opens a new window (3 windows)" '[ $(count) -eq 3 ]'
 
 stop
+
+# A tab that shows a program from the background moves together with the tab it was typed in.
+# That ended the X server too.
+Xvfb :98 -screen 0 1920x1080x24 > /dev/null 2>&1 &
+export DISPLAY=:98
+wait_until "xwininfo -root > /dev/null 2>&1" || { echo "FAIL Xvfb"; stop; exit 1; }
+export XDG_CONFIG_HOME=$(mktemp -d) CCC_GPU=0
+mkdir "$XDG_CONFIG_HOME/ccc"
+echo '{ "prewarm": { "sh": "" } }' > "$XDG_CONFIG_HOME/ccc/.usersettings"
+answer=$XDG_CONFIG_HOME/answer
+# The pid of the tab process that reads the keys of a window.
+ask() {
+    rm -f "$answer"
+    xdotool windowfocus --sync "$1"
+    xdotool type --delay 15 "printenv CCC_TAB > $answer.new && mv $answer.new $answer"
+    xdotool key Return
+    wait_until '[ -s "$answer" ]'
+    cat "$answer" 2> /dev/null || echo "no answer"
+}
+say() { xdotool windowfocus --sync "$1"; xdotool type --delay 15 "$2"; xdotool key Return; sleep 1; }
+./bin/ccc --nowrap &
+wait_until '[ $(count) -eq 1 ]'
+a=$(windows)
+xdotool windowmove "$a" 0 0
+./bin/ccc --nowrap &
+wait_until '[ $(count) -eq 2 ]'
+b=$(windows | grep -v "^$a$")
+xdotool windowmove "$b" 1000 0
+sleep 2
+below=$(ask "$a")
+say "$a" sh
+above=$(ask "$a")
+check "sh came from the background" '[ "$below" -gt 0 ] && [ "$above" -gt 0 ] && [ "$below" != "$above" ]'
+xdotool mousemove 60 18 mousedown 1
+move 60 18 1060 18
+xdotool mouseup 1
+wait_until '[ $(count) -eq 1 ]'
+check "the window without tabs closes" '[ "$(windows)" = "$b" ]'
+check "the program runs on in the other window" '[ "$(ask "$b")" = "$above" ]'
+# Dropped on the first tab, it took its place.
+xdotool mousemove 1060 18 mousedown 1
+move 1060 18 700 800
+xdotool mouseup 1
+wait_until '[ $(count) -eq 2 ]'
+c=$(windows | grep -v "^$b$")
+sleep 1
+check "torn off, the program runs on in a new window" '[ "$(ask "$c")" = "$above" ]'
+say "$c" exit
+check "its prompt is back when it ends" '[ "$(ask "$c")" = "$below" ]'
+stop
+rm -rf "$XDG_CONFIG_HOME"
 exit $fail

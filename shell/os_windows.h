@@ -158,6 +158,13 @@ inline Handle takeStdHandle(int fd) {
     return own;
 }
 
+// A handle from Spawn::pass, by its number on the command line.
+inline Handle takePassedHandle(const std::string& number) {
+    HANDLE h = reinterpret_cast<HANDLE>((uintptr_t)strtoull(number.c_str(), nullptr, 10)), own = nullptr;
+    if (h) DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    return own;
+}
+
 inline bool isConsole(Handle h) { return GetFileType(h) == FILE_TYPE_CHAR; }
 
 inline Handle opened(HANDLE h) { return h == INVALID_HANDLE_VALUE ? NO_HANDLE : h; }
@@ -223,6 +230,8 @@ struct Process {
 struct Spawn {
     std::string exe, cmdline, dir;
     Handle in = NO_HANDLE, out = NO_HANDLE, err = NO_HANDLE;
+    // Two more handles for the child, or none. The command line gets their numbers at its end, for takePassedHandle.
+    Handle pass[2] = { NO_HANDLE, NO_HANDLE };
     const EnvList* env = nullptr;
     bool hidden = false;
     // Windows: no console at all (a tab hosts its own console server), which saves starting a conhost.
@@ -666,9 +675,16 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     si.StartupInfo.hStdInput = in;
     si.StartupInfo.hStdOutput = out;
     si.StartupInfo.hStdError = err;
-    HANDLE list[3];
+    HANDLE list[5];
     int count = 0;
-    for (HANDLE h : { in, out, err })
+    std::string cmdline = s.cmdline;
+    HANDLE pass[2] = {};
+    if (s.pass[0])
+        for (int k = 0; k < 2; ++k) {
+            pass[k] = inheritable(s.pass[k]);
+            cmdline += " " + std::to_string((unsigned long long)reinterpret_cast<uintptr_t>(pass[k]));
+        }
+    for (HANDLE h : { in, out, err, pass[0], pass[1] })
         if (h && std::find(list, list + count, h) == list + count) list[count++] = h;
     // The child inherits only these handles, or none: an empty list is no valid attribute.
     DWORD flags = CREATE_UNICODE_ENVIRONMENT | (s.noConsole ? DETACHED_PROCESS : s.hidden ? CREATE_NO_WINDOW : 0);
@@ -678,7 +694,7 @@ inline bool spawn(const Spawn& s, Process& p, int& error) {
     }
     else si.StartupInfo.cb = sizeof(si.StartupInfo);
     PROCESS_INFORMATION pi = {};
-    std::wstring wcmd = wide(s.cmdline), wexe = wide(s.exe), wdir = wide(s.dir);
+    std::wstring wcmd = wide(cmdline), wexe = wide(s.exe), wdir = wide(s.dir);
     std::vector<wchar_t> block;
     if (s.env) block = environmentBlock(*s.env);
     BOOL ok = CreateProcessW(wexe.c_str(), &wcmd[0], nullptr, nullptr, count > 0, flags, block.empty() ? nullptr : block.data(),

@@ -210,8 +210,8 @@ private:
                 for (std::string& w : warmCommands) w = u.text<std::string>();
                 break;
             case Msg::Use: typed.push_back(u.text<std::string>()); wakeFrame(); break;
-            // A window that never saw the question cannot answer it.
-            case Msg::Attach: warmCommands.clear(); term.host.answerWarm(false, 0); channel.resume(); credit = true; attached = true; sentBitmaps.clear(); requestFrame(); break;
+            // A window that never saw the question cannot answer it, unless the program came along and covers this tab.
+            case Msg::Attach: warmCommands.clear(); if (!u.get<bool>()) term.host.answerWarm(false, 0); channel.resume(); credit = true; attached = true; sentBitmaps.clear(); requestFrame(); break;
             default: break;
             }
         }
